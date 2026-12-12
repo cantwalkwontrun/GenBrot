@@ -7,6 +7,7 @@ mod editing;
 mod formula_editor;
 mod formula_generator;
 mod gallery;
+mod icons;
 mod library;
 mod navigation;
 mod output;
@@ -2102,25 +2103,11 @@ impl Studio {
 
     fn sidebar(&mut self, ui: &mut egui::Ui, right_visible: bool) {
         let compact = self.tabbed();
-        if compact {
-            let tabs = ["Explore", "Formula", "Colour"];
-            let tabs = if right_visible { &tabs[..2] } else { &tabs[..] };
-            if self.sidebar_tab >= tabs.len() {
-                self.sidebar_tab = 0;
-            }
-            ui.horizontal(|ui| {
-                for (i, label) in tabs.iter().enumerate() {
-                    ui.selectable_value(&mut self.sidebar_tab, i, *label);
-                }
-            });
-            ui.separator();
-            if self.sidebar_tab == 2 {
-                self.inspector(ui);
-                return;
-            }
+        if compact && self.sidebar_tab == 2 {
+            self.inspector(ui);
+            return;
         }
         if !compact || self.sidebar_tab == 1 {
-            section(ui, "Formula");
             self.formula_controls(ui);
             self.gallery_button(ui);
             ui.separator();
@@ -2255,7 +2242,6 @@ impl Studio {
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Colour");
         self.colour_controls(ui);
         ui.separator();
         section(ui, "Detail");
@@ -2545,7 +2531,7 @@ impl eframe::App for Studio {
 
 fn section(ui: &mut egui::Ui, name: &str) {
     ui.add_space(5.);
-    ui.label(RichText::new(name).size(20.).strong());
+    ui.label(RichText::new(name).heading().strong());
     ui.add_space(4.);
 }
 
@@ -2563,6 +2549,7 @@ fn headless(
 
 #[cfg(test)]
 fn configure_style(ctx: &egui::Context) {
+    appearance::install_fonts(ctx);
     appearance::Theme::default().apply(ctx);
 }
 

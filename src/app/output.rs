@@ -161,8 +161,8 @@ impl Studio {
                 brand_icon(ui, 30.);
                 ui.label(
                     RichText::new("Review video export")
-                        .size(17.)
-                        .strong()
+                        .heading()
+                        .size(19.)
                         .color(accent),
                 );
             });

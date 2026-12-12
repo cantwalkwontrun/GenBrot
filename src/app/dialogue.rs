@@ -126,7 +126,7 @@ impl Studio {
             ui.set_width(380.);
             ui.horizontal(|ui| {
                 brand_icon(ui, 30.);
-                ui.label(RichText::new("GenBrot").size(17.).strong().color(accent));
+                ui.label(RichText::new("GenBrot").heading().size(19.).color(accent));
             });
             ui.add_space(7.);
             let stopping = matches!(prompt.action, Departure::Close) && self.has_exports();

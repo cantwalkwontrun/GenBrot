@@ -4,19 +4,21 @@ An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](ht
 
 ## Run
 
-On Windows, launch `target\release\genbrot.exe`, or build and run with a recent Rust toolchain:
+On x64 Windows, download the ZIP from the [latest release](https://github.com/cantwalkwontrun/GenBrot/releases/latest), extract it and open `GenBrot.exe`. Video export requires FFmpeg. You can explore fractals and save PNGs without it.
+
+To build from source with a recent Rust toolchain, run
 
 ```powershell
-cargo run --release
+cargo run --release --locked
 ```
 
 Select **CPU** or **GPU** under **Fractal processor** in **Detail** or **Video Export**. The selection applies to the live canvas and video frames. The canvas reports the processor that rendered the image, including the reason when the GPU selection falls back to the CPU. Choose the FFmpeg H.264 encoder separately. PNG export is built in.
 
 ## Appearance
 
-Open **Themes** for 14 colour schemes with mirrored backgrounds. Use **Background opacity** to set the strength of the pattern, **Left** and **Right** to show or hide panels and **Tabbed sidebar** to group the controls. Changing theme keeps your layout. Narrow windows show one side at a time. Confirmation dialogues, export checks and track mapping follow the theme. The operating system provides the file pickers.
+Open **Themes** for 14 colour schemes with mirrored backgrounds. Use **Background opacity** to set the strength of the pattern and **Tabbed sidebar** to group the controls. The arrow icons at the top of each sidebar collapse and reopen it. They stay in place while you scroll. Changing theme keeps your layout. Narrow windows show one side at a time. Confirmation dialogues, export checks and track mapping follow the theme. The operating system provides the file pickers.
 
-GenBrot reads the existing Mandelbrot Studio preference, recovery and preset folders. Windows uses installed Roboto and Roboto Mono fonts, with the bundled UI fonts as fallbacks. The [pixel-art collection](assets/GenBrot-designs.png) includes twelve editable [icons](assets/icons) and [wordmarks](assets/logos). Sea Glass is the default app icon.
+GenBrot reads the existing Mandelbrot Studio preference, recovery and preset folders. Headings use the bundled [Chakra Petch SemiBold](https://fonts.google.com/specimen/Chakra+Petch) by Cadson Demak under the [SIL Open Font License](assets/fonts/OFL.txt). Windows uses installed Roboto and Roboto Mono for controls and text, with the bundled UI fonts as fallbacks. The [pixel-art collection](assets/GenBrot-designs.png) includes twelve editable [icons](assets/icons) and [wordmarks](assets/logos). Sea Glass is the default app icon.
 
 ## Palettes and colour-vision previews
 
@@ -52,7 +54,9 @@ Open **Formula generator** to choose a Mandelbrot or Julia setup, a power, an or
 
 Custom formulas support magnification up to `10^10`. Select a built-in location or turn off **Use custom formula** to return to the Mandelbrot renderer.
 
-Open **Variation gallery** to render six thumbnails from the active custom formula. The built-in Mandelbrot view starts the gallery with a Julia formula. Set a **Seed** and **Variation strength**, then click **Generate**. The same base, seed and strength reproduce the same slider values. Hover over a thumbnail to see its parameters. **Pin** keeps a thumbnail when you generate another set, **Use** loads it onto the canvas, and **Save preset** keeps the formula, seed and strength in **My saved presets**.
+Open **Variation gallery** to render six thumbnails from the active custom formula. The built-in Mandelbrot view starts the gallery with a Julia formula. Set **Seed** and **Strength**, then click **Generate**. The same base, seed and strength reproduce the same slider values.
+
+Click a thumbnail or its caption to apply it. Hover over the image to see its parameters. The square pin at the top left keeps a variation when you generate another set. Click it again to unpin. The save icon at the top right adds the variation to **My saved presets** without changing the canvas. The fixed-size window shows three rows. When pinned variations add more columns, use the arrows to browse them.
 
 ## Save and recover a project
 

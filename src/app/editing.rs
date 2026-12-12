@@ -180,8 +180,8 @@ impl Studio {
                 brand_icon(ui, 30.);
                 ui.label(
                     RichText::new("Map animation tracks")
-                        .size(17.)
-                        .strong()
+                        .heading()
+                        .size(19.)
                         .color(accent),
                 );
             });

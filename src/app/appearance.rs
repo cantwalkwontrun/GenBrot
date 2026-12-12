@@ -93,15 +93,24 @@ impl Theme {
             (egui::TextStyle::Body, 14.),
             (egui::TextStyle::Button, 14.),
             (egui::TextStyle::Small, 12.),
-            (egui::TextStyle::Heading, 20.),
         ] {
             style
                 .text_styles
                 .insert(kind, egui::FontId::proportional(size));
         }
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::new(21., heading_family()),
+        );
         ctx.set_style_of(egui::Theme::Dark, style);
         ctx.set_theme(egui::Theme::Dark);
     }
+}
+
+const HEADING_FONT: &str = "Chakra Petch SemiBold";
+
+fn heading_family() -> egui::FontFamily {
+    egui::FontFamily::Name(HEADING_FONT.into())
 }
 
 pub(super) fn install_fonts(ctx: &egui::Context) {
@@ -125,6 +134,16 @@ pub(super) fn install_fonts(ctx: &egui::Context) {
                 .insert(0, name.into());
         }
     }
+    fonts.font_data.insert(
+        HEADING_FONT.into(),
+        egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/ChakraPetch-SemiBold.ttf"
+        ))
+        .into(),
+    );
+    let mut headings = fonts.families[&egui::FontFamily::Proportional].clone();
+    headings.insert(0, HEADING_FONT.into());
+    fonts.families.insert(heading_family(), headings);
     ctx.set_fonts(fonts);
 }
 
@@ -352,7 +371,7 @@ impl Studio {
                     }
                     super::brand_icon(ui, 38.);
                     if wide {
-                        ui.label(RichText::new("GenBrot").size(22.).strong().color(accent));
+                        ui.label(RichText::new("GenBrot").heading().size(25.).color(accent));
                         ui.add_space(12.);
                     }
                     ui.menu_button("Project", |ui| {
@@ -473,61 +492,110 @@ impl Studio {
                                 self.timeline.open = true;
                             }
                         }
-                        ui.separator();
-                        let right_visible =
-                            self.appearance.right && (wide || !self.appearance.left);
-                        if ui
-                            .selectable_label(right_visible, "Right")
-                            .on_hover_text("Show or hide the colour and detail panel")
-                            .clicked()
-                        {
-                            self.appearance.right = !right_visible;
-                            if !wide && self.appearance.right {
-                                self.appearance.left = false;
-                            }
-                        }
-                        if ui
-                            .toggle_value(&mut self.appearance.left, "Left")
-                            .on_hover_text("Show or hide the controls panel")
-                            .clicked()
-                            && !wide
-                            && self.appearance.left
-                        {
-                            self.appearance.right = false;
-                        }
                     });
                 });
             });
     }
 
+    fn sidebar_heading(&mut self, ui: &mut egui::Ui, left: bool, show_right: bool) {
+        if left && self.tabbed() {
+            let tabs = ["Explore", "Formula", "Colour"];
+            let tabs = if show_right { &tabs[..2] } else { &tabs[..] };
+            if self.sidebar_tab >= tabs.len() {
+                self.sidebar_tab = 0;
+            }
+            ui.spacing_mut().button_padding.x = 7.;
+            ui.spacing_mut().item_spacing.x = 5.;
+            for (index, label) in tabs.iter().enumerate() {
+                ui.selectable_value(
+                    &mut self.sidebar_tab,
+                    index,
+                    RichText::new(*label).heading().size(15.),
+                );
+            }
+        } else {
+            let title = if left { "Formula" } else { "Colour" };
+            ui.label(
+                RichText::new(title)
+                    .heading()
+                    .color(self.appearance.theme.accent()),
+            );
+        }
+    }
+
     pub(super) fn side_panels(&mut self, ui: &mut egui::Ui) {
         let prefs = self.appearance;
-        let both = ui.available_width() >= 1110.;
-        if prefs.left {
-            egui::Panel::left("left_panel")
-                .exact_size(306.)
+        let wide = ui.available_width() >= 1110.;
+        let show_right = prefs.right && (wide || !prefs.left);
+        for (left, expanded) in [(true, prefs.left), (false, show_right)] {
+            let panel = if left {
+                egui::Panel::left("left_panel")
+            } else {
+                egui::Panel::right("right_panel")
+            };
+            let frame = if expanded {
+                prefs.panel().stroke(Stroke::NONE)
+            } else {
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 20))
+            };
+            panel
+                .exact_size(if expanded { 306. } else { 42. })
                 .resizable(false)
-                .frame(prefs.panel())
+                .show_separator_line(false)
+                .frame(frame)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("left_tools")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().slider_width = 170.;
-                            self.sidebar(ui, both && prefs.right);
-                        });
-                });
-        }
-        if prefs.right && (both || !prefs.left) {
-            egui::Panel::right("right_panel")
-                .exact_size(306.)
-                .resizable(false)
-                .frame(prefs.panel())
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("right_tools")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.inspector(ui));
+                    let toggle = |ui: &mut egui::Ui| {
+                        let (_, rect) = ui.allocate_space(vec2(30., 30.));
+                        super::icons::Icon::Sidebar { left, expanded }
+                            .button(ui, rect, egui::Id::unique(("toggle-sidebar", left)))
+                            .clicked()
+                    };
+                    let clicked = if expanded {
+                        ui.horizontal(|ui| {
+                            if left {
+                                self.sidebar_heading(ui, true, show_right);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    toggle,
+                                )
+                                .inner
+                            } else {
+                                let clicked = toggle(ui);
+                                self.sidebar_heading(ui, false, show_right);
+                                clicked
+                            }
+                        })
+                        .inner
+                    } else {
+                        toggle(ui)
+                    };
+                    if clicked {
+                        if left {
+                            self.appearance.left = !expanded;
+                            if !wide && !expanded {
+                                self.appearance.right = false;
+                            }
+                        } else {
+                            self.appearance.right = !expanded;
+                            if !wide && !expanded {
+                                self.appearance.left = false;
+                            }
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    if expanded {
+                        egui::ScrollArea::vertical()
+                            .id_salt(if left { "left_tools" } else { "right_tools" })
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if left {
+                                    ui.spacing_mut().slider_width = 170.;
+                                    self.sidebar(ui, show_right);
+                                } else {
+                                    self.inspector(ui);
+                                }
+                            });
+                    }
                 });
         }
     }
@@ -554,7 +622,7 @@ impl Studio {
     }
 
     pub(super) fn artwork(&mut self, ui: &mut egui::Ui) {
-        let mut frame = self.appearance.panel().inner_margin(0);
+        let mut frame = self.appearance.panel().stroke(Stroke::NONE).inner_margin(0);
         frame.fill = self.appearance.theme.base();
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             egui::Frame::new()
@@ -578,8 +646,9 @@ impl Studio {
                         };
                         ui.label(
                             RichText::new(title)
-                                .color(self.appearance.theme.accent())
-                                .strong(),
+                                .heading()
+                                .size(16.)
+                                .color(self.appearance.theme.accent()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.timeline.preview {
@@ -729,6 +798,72 @@ mod tests {
         assert!(!studio.tabbed());
     }
 
+    #[test]
+    fn sidebar_icons_reopen_both_panels_at_small_and_large_sizes() {
+        for (width, tabbed) in [(850., false), (850., true), (1440., false), (1440., true)] {
+            let ctx = egui::Context::default();
+            let mut app = Studio::with_context(&ctx);
+            app.appearance.tabbed = Some(tabbed);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.));
+            let draw = |app: &mut Studio, events| {
+                crate::app::headless(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.toolbar(ui);
+                        app.side_panels(ui);
+                    },
+                )
+            };
+            let toggle = |app: &mut Studio, left: bool| {
+                // egui hit-tests against the preceding pass. Let the new layout
+                // replace the previous button rect before targeting it.
+                draw(app, vec![]);
+                draw(app, vec![]);
+                let id = egui::Id::unique(("toggle-sidebar", left));
+                let response = ctx.read_response(id).unwrap();
+                assert!(screen.contains_rect(response.rect) && response.rect.top() > 66.);
+                let pos = response.rect.center();
+                let press = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                draw(
+                    app,
+                    vec![egui::Event::PointerMoved(pos), press(true), press(false)],
+                );
+            };
+            draw(&mut app, vec![]);
+            let output = draw(&mut app, vec![]);
+            for item in output.shapes {
+                if let egui::Shape::Text(text) = item.shape {
+                    assert!(!matches!(text.galley.job.text.as_str(), "Left" | "Right"));
+                }
+            }
+            if width < 1110. {
+                toggle(&mut app, false);
+                assert!(app.appearance.right && !app.appearance.left);
+                toggle(&mut app, true);
+                assert!(app.appearance.left && !app.appearance.right);
+            } else {
+                toggle(&mut app, false);
+                assert!(!app.appearance.right && app.appearance.left);
+            }
+            toggle(&mut app, true);
+            assert!(!app.appearance.left && !app.appearance.right);
+            toggle(&mut app, false);
+            assert!(app.appearance.right && !app.appearance.left);
+            toggle(&mut app, true);
+            assert!(app.appearance.left);
+            assert_eq!(app.appearance.right, width >= 1110.);
+        }
+    }
     #[test]
     fn theme_menu_fits_and_palette_selection_updates_the_preview() {
         let ctx = egui::Context::default();
