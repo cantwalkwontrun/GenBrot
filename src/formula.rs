@@ -1,0 +1,993 @@
+use num_complex::Complex64;
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+pub const MAX_FORMULA_ZOOM: f64 = 10.0;
+pub const ESCAPE_RADIUS: std::ops::RangeInclusive<f64> = 0.25..=1024.0;
+pub const PARAMETER_LIMIT: f64 = 1_000_000.0;
+const MAX_PARAMETERS: usize = 8;
+pub const MAX_EXPRESSION_BYTES: usize = 1024;
+const MAX_OPERATIONS: usize = 128;
+const MAX_DEPTH: usize = 40;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Parameter {
+    pub name: String,
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Parameter {
+    fn new(name: String, value: f64) -> Self {
+        Self {
+            name,
+            value,
+            min: -2.0,
+            max: 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FormulaSettings {
+    pub seed: String,
+    pub recurrence: String,
+    pub escape_radius: f64,
+    pub parameters: Vec<Parameter>,
+}
+
+impl FormulaSettings {
+    pub fn compile(&mut self) -> Result<Arc<Program>, String> {
+        if !ESCAPE_RADIUS.contains(&self.escape_radius) {
+            return Err("Escape radius must be in the range 0.25–1024.".into());
+        }
+        let mut names = Vec::new();
+        let seed = Parser::compile(&self.seed, &mut names)
+            .map_err(|error| format!("Initial value: {error}"))?;
+        let recurrence = Parser::compile(&self.recurrence, &mut names)
+            .map_err(|error| format!("Next value: {error}"))?;
+
+        let parameters = names
+            .into_iter()
+            .map(|name| {
+                let Some(found) = self
+                    .parameters
+                    .iter()
+                    .find(|parameter| parameter.name == name)
+                else {
+                    return Ok(Parameter::new(name, 0.0));
+                };
+                if !(-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&found.min)
+                    || !(-PARAMETER_LIMIT..=PARAMETER_LIMIT).contains(&found.max)
+                    || found.min >= found.max
+                    || !(found.min..=found.max).contains(&found.value)
+                {
+                    return Err(format!("Invalid range or value for {name}."));
+                }
+                Ok(found.clone())
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.parameters = parameters;
+        Ok(Arc::new(Program {
+            seed,
+            recurrence,
+            parameter_names: self
+                .parameters
+                .iter()
+                .map(|parameter| parameter.name.clone())
+                .collect(),
+            shader: OnceLock::new(),
+        }))
+    }
+
+    /// Creates a render snapshot from the program compiled for these settings.
+    pub fn snapshot(&self, program: &Arc<Program>) -> Formula {
+        let mut values = [0.0; MAX_PARAMETERS];
+        for (value, parameter) in values.iter_mut().zip(&self.parameters) {
+            *value = parameter.value;
+        }
+        Formula {
+            program: Arc::clone(program),
+            escape_squared: self.escape_radius * self.escape_radius,
+            values,
+        }
+    }
+}
+
+pub struct Example {
+    pub name: &'static str,
+    pub explanation: &'static str,
+    seed: &'static str,
+    recurrence: &'static str,
+    defaults: &'static [(&'static str, f64, f64, f64)],
+}
+
+impl Example {
+    pub fn settings(&self) -> FormulaSettings {
+        FormulaSettings {
+            seed: self.seed.into(),
+            recurrence: self.recurrence.into(),
+            escape_radius: 4.0,
+            parameters: self
+                .defaults
+                .iter()
+                .map(|&(name, value, min, max)| Parameter {
+                    name: name.into(),
+                    value,
+                    min,
+                    max,
+                })
+                .collect(),
+        }
+    }
+}
+
+pub const QUADRATIC: Example = Example {
+    name: "Quadratic",
+    explanation: "Square the current value and add the pixel coordinate. At scale 1 this is the classic Mandelbrot rule.",
+    seed: "0",
+    recurrence: "z^2 + scale*c",
+    defaults: &[("scale", 1.0, -2.0, 2.0)],
+};
+
+pub const JULIA: Example = Example {
+    name: "Julia",
+    explanation: "Start at each pixel and add the same complex constant after every square. Moving a and b changes that constant.",
+    seed: "c",
+    recurrence: "z^2 + complex(a, b)",
+    defaults: &[("a", -0.123, -2.0, 2.0), ("b", 0.745, -2.0, 2.0)],
+};
+
+pub const EXAMPLES: [Example; 7] = [
+    QUADRATIC,
+    JULIA,
+    Example {
+        name: "Multibrot",
+        explanation: "Replace the square with a higher power. Changing power changes the symmetry and branching.",
+        seed: "0",
+        recurrence: "z^power + c",
+        defaults: &[("power", 3.0, 1.0, 8.0)],
+    },
+    Example {
+        name: "Burning Ship",
+        explanation: "Fold the real and imaginary parts across their axes before squaring.",
+        seed: "0",
+        recurrence: "absxy(z)^2 + c",
+        defaults: &[],
+    },
+    Example {
+        name: "Tricorn",
+        explanation: "Mirror the imaginary part before squaring to get the three-armed outline.",
+        seed: "0",
+        recurrence: "conj(z)^2 + c",
+        defaults: &[],
+    },
+    Example {
+        name: "Phoenix Julia",
+        explanation: "Mix part of the previous step into the next one so the orbit remembers where it was.",
+        seed: "c",
+        recurrence: "z^2 + a + b*prev",
+        defaults: &[("a", 0.5667, -2.0, 2.0), ("b", -0.5, -2.0, 2.0)],
+    },
+    Example {
+        name: "Real fold",
+        explanation: "Square z, then fold just the real part before adding c. The imaginary part keeps its sign.",
+        seed: "0",
+        recurrence: "complex(abs(re(z^2)), im(z^2)) + c",
+        defaults: &[],
+    },
+];
+
+pub struct Program {
+    seed: Expression,
+    recurrence: Expression,
+    parameter_names: Vec<String>,
+    shader: OnceLock<Result<Shader, &'static str>>,
+}
+
+// Each expression has at most 64 leaves. Pack two complex values per WGSL vec4.
+pub type Uniforms = [[f32; 4]; MAX_OPERATIONS / 2];
+
+struct Shader {
+    source: String,
+    uniforms: Vec<Expression>,
+}
+
+#[derive(Clone)]
+pub struct Formula {
+    program: Arc<Program>,
+    escape_squared: f64,
+    values: [f64; MAX_PARAMETERS],
+}
+
+impl Formula {
+    pub fn gpu_program(&self) -> Result<(&str, Uniforms, f32, usize), &'static str> {
+        let shader = self
+            .program
+            .shader
+            .get_or_init(|| {
+                let mut uniforms = Vec::new();
+                let seed = self
+                    .program
+                    .seed
+                    .shader_function("initial", &mut uniforms)?;
+                let rule = self
+                    .program
+                    .recurrence
+                    .shader_function("next_value", &mut uniforms)?;
+                Ok(Shader {
+                    source: format!("const NATIVE: bool = false;\n{seed}\n{rule}"),
+                    uniforms,
+                })
+            })
+            .as_ref()
+            .map_err(|error| *error)?;
+        let mut params = [[0.0; 4]; MAX_OPERATIONS / 2];
+        let inputs = Inputs {
+            c: Complex64::ZERO,
+            z: Complex64::ZERO,
+            previous: Complex64::ZERO,
+            iteration: 0,
+            parameters: &self.values,
+        };
+        let mut scratch = Scratch::default();
+        for (i, expression) in shader.uniforms.iter().enumerate() {
+            let value = expression.evaluate(&inputs, &mut scratch);
+            if needs_double(value.re) || needs_double(value.im) {
+                return Err("formula parameter expression needs double precision");
+            }
+            let offset = 2 * (i % 2);
+            params[i / 2][offset] = value.re as f32;
+            params[i / 2][offset + 1] = value.im as f32;
+        }
+        // Round both the radius and the seed in the same domain before squaring.
+        let radius = self.escape_squared.sqrt() as f32;
+        let radius_squared = radius * radius;
+        if !self
+            .program
+            .seed
+            .0
+            .iter()
+            .any(|op| matches!(op, Instruction::Pixel))
+        {
+            let z = self.program.seed.evaluate(&inputs, &mut scratch);
+            let r = z.re as f32;
+            let i = z.im as f32;
+            let squared = r * r + i * i;
+            if (z.norm_sqr() <= self.escape_squared) != (squared <= radius_squared)
+                || ((r != 0.0 && i != 0.0)
+                    && (squared - radius_squared).abs() <= 4.0 * f32::EPSILON * radius_squared)
+            {
+                return Err("initial escape threshold needs double precision");
+            }
+        }
+        Ok((
+            &shader.source,
+            params,
+            radius_squared,
+            self.program.recurrence.0.len(),
+        ))
+    }
+
+    // Adapt c ± a constant (including time-evaluated parameters) to take the
+    // small pixel offset as input. Subtract the centre in fixed point first.
+    pub fn relative_to(&self, view: &crate::fractal::View) -> Option<Self> {
+        use crate::fixed::Fixed;
+        use Instruction::{Constant, Parameter, Pixel};
+        let translate = |expression: &Expression| {
+            let bound = Expression(
+                expression
+                    .0
+                    .iter()
+                    .map(|op| match *op {
+                        Parameter(i) => Constant(self.values[i].into()),
+                        other => other,
+                    })
+                    .collect(),
+            );
+            let mut code = bound.shader_instructions();
+            for index in 0..code.len() {
+                if !matches!(code[index], Pixel) {
+                    continue;
+                }
+                let Constant(offset) = *code.get(index + 1)? else {
+                    return None;
+                };
+                let sign = match code.get(index + 2)? {
+                    Instruction::Binary(Binary::Subtract) => -1.,
+                    Instruction::Binary(Binary::Add) => 1.,
+                    _ => return None,
+                };
+                if !offset.is_finite() {
+                    return None;
+                }
+                let x = view.re.add(&Fixed::from_f64(sign * offset.re)).to_f64();
+                let y = view.im.add(&Fixed::from_f64(sign * offset.im)).to_f64();
+                let step = view.span();
+                if x.abs().max(y.abs()) * f64::EPSILON > step / 65536.0 {
+                    return None;
+                }
+                code[index + 1] = Constant(Complex64::new(x, y));
+                code[index + 2] = Instruction::Binary(Binary::Add);
+            }
+            Some(Expression(code))
+        };
+        Some(Self {
+            program: Arc::new(Program {
+                seed: translate(&self.program.seed)?,
+                recurrence: translate(&self.program.recurrence)?,
+                parameter_names: self.program.parameter_names.clone(),
+                shader: OnceLock::new(),
+            }),
+            ..self.clone()
+        })
+    }
+
+    pub fn evaluated_parameters(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.program
+            .parameter_names
+            .iter()
+            .zip(self.values)
+            .map(|(name, value)| (name.as_str(), value))
+    }
+
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{:?}|{:?}|{:?}|{:?}|{}",
+            self.program.seed.0,
+            self.program.recurrence.0,
+            self.program.parameter_names,
+            self.values,
+            self.escape_squared,
+        )
+    }
+
+    pub fn parameter_index(&self, name: &str) -> Option<usize> {
+        self.program
+            .parameter_names
+            .iter()
+            .position(|parameter| parameter == name)
+    }
+
+    #[cfg(test)]
+    pub fn parameter(&self, index: usize) -> Option<f64> {
+        (index < self.program.parameter_names.len()).then(|| self.values[index])
+    }
+
+    pub fn set_parameter(&mut self, index: usize, value: f64) {
+        self.values[index] = value;
+    }
+
+    pub fn escape(
+        &self,
+        c: Complex64,
+        max_iterations: u32,
+        generation: u64,
+        current: &AtomicU64,
+        scratch: &mut Scratch,
+    ) -> f32 {
+        let mut inputs = Inputs {
+            c,
+            z: Complex64::ZERO,
+            previous: Complex64::ZERO,
+            iteration: 0,
+            parameters: &self.values,
+        };
+        inputs.z = self.program.seed.evaluate(&inputs, scratch);
+        let mut last_squared = inputs.z.norm_sqr();
+        if !last_squared.is_finite() || last_squared > self.escape_squared {
+            return 0.0;
+        }
+        for step in 0..max_iterations {
+            if step & 63 == 0 && current.load(Ordering::Relaxed) != generation {
+                return -1.0;
+            }
+            inputs.iteration = step;
+            let next = self.program.recurrence.evaluate(&inputs, scratch);
+            let squared = next.norm_sqr();
+            if !squared.is_finite() {
+                return (step + 1) as f32;
+            }
+            if squared > self.escape_squared {
+                // Estimate where this step crossed the bailout circle without
+                // assuming the growth rate of the quadratic Mandelbrot formula.
+                let fraction = (self.escape_squared - last_squared) / (squared - last_squared);
+                return (step as f64 + fraction) as f32;
+            }
+            last_squared = squared;
+            inputs.previous = inputs.z;
+            inputs.z = next;
+        }
+        -1.0
+    }
+}
+
+struct Inputs<'a> {
+    c: Complex64,
+    z: Complex64,
+    previous: Complex64,
+    iteration: u32,
+    parameters: &'a [f64; MAX_PARAMETERS],
+}
+
+pub struct Scratch([Complex64; MAX_OPERATIONS]);
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self([Complex64::ZERO; MAX_OPERATIONS])
+    }
+}
+
+struct Expression(Vec<Instruction>);
+
+#[derive(Clone, Copy, Debug)]
+enum Instruction {
+    Constant(Complex64),
+    Pixel,
+    Value,
+    Previous,
+    Iteration,
+    Parameter(usize),
+    Unary(Unary),
+    Binary(Binary),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Unary {
+    Negate,
+    IntegerPower(i32),
+    Abs,
+    AbsComponents,
+    Argument,
+    Conjugate,
+    Real,
+    Imaginary,
+    Sin,
+    Cos,
+    Exp,
+    Log,
+    Sqrt,
+}
+
+impl Unary {
+    fn apply(self, value: Complex64) -> Complex64 {
+        match self {
+            Self::Negate => -value,
+            Self::IntegerPower(2) => value * value,
+            Self::IntegerPower(3) => value * value * value,
+            Self::IntegerPower(power) => value.powi(power),
+            Self::Abs => value.norm().into(),
+            Self::AbsComponents => Complex64::new(value.re.abs(), value.im.abs()),
+            Self::Argument => value.arg().into(),
+            Self::Conjugate => value.conj(),
+            Self::Real => value.re.into(),
+            Self::Imaginary => value.im.into(),
+            Self::Sin => value.sin(),
+            Self::Cos => value.cos(),
+            Self::Exp => value.exp(),
+            Self::Log => value.ln(),
+            Self::Sqrt => value.sqrt(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Binary {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Power,
+    Complex,
+}
+
+impl Binary {
+    fn apply(self, left: Complex64, right: Complex64) -> Complex64 {
+        match self {
+            Self::Add => left + right,
+            Self::Subtract => left - right,
+            Self::Multiply => left * right,
+            Self::Divide => left.fdiv(right),
+            Self::Power if right.im == 0.0 => {
+                if let Some(power) = small_integer(right.re) {
+                    Unary::IntegerPower(power).apply(left)
+                } else if left == Complex64::ZERO && right.re > 0.0 {
+                    Complex64::ZERO
+                } else {
+                    left.powf(right.re)
+                }
+            }
+            Self::Power => left.powc(right),
+            Self::Complex => Complex64::new(left.re, right.re),
+        }
+    }
+}
+
+fn needs_double(x: f64) -> bool {
+    let rounded = x as f32;
+    !rounded.is_finite()
+        || (x != 0.0 && !rounded.is_normal())
+        || (x != f64::from(rounded) && rounded.fract() == 0.0)
+}
+
+fn small_integer(value: f64) -> Option<i32> {
+    (value.fract() == 0.0 && (-32.0..=32.0).contains(&value)).then_some(value as i32)
+}
+
+impl Expression {
+    // Collapse literal subexpressions in CPU precision before narrowing shader constants.
+    // Keep the original instructions for project fingerprints and the CPU evaluator.
+    fn shader_instructions(&self) -> Vec<Instruction> {
+        use Instruction::{Binary, Constant, Unary};
+        let mut code = Vec::with_capacity(self.0.len());
+        for &op in &self.0 {
+            let folded = match (op, code.as_slice()) {
+                (Unary(f), [.., Constant(x)]) => Some((1, f.apply(*x))),
+                (Binary(f), [.., Constant(a), Constant(b)]) => Some((2, f.apply(*a, *b))),
+                _ => None,
+            };
+            if let Some((count, value)) = folded {
+                code.truncate(code.len() - count);
+                code.push(Constant(value));
+            } else {
+                code.push(op);
+            }
+        }
+        code
+    }
+
+    // For each postfix subtree, remember where it starts if it depends only on
+    // parameters and literals. Evaluate maximal such subtrees once per frame in
+    // f64. Changing a slider updates the uniforms without recompiling the shader.
+    fn extract_uniforms(&self, uniforms: &mut Vec<Expression>) -> Vec<Instruction> {
+        use Instruction::{Binary, Constant, Parameter, Unary};
+        let code = self.shader_instructions();
+        let mut starts: Vec<Option<usize>> = Vec::with_capacity(code.len());
+        let mut stack = Vec::new();
+        for (i, op) in code.iter().enumerate() {
+            let start = match op {
+                Constant(_) | Parameter(_) => Some(i),
+                Unary(_) => stack.pop().unwrap(),
+                Binary(_) => {
+                    let right = stack.pop().unwrap();
+                    let left = stack.pop().unwrap();
+                    right.and(left)
+                }
+                _ => None,
+            };
+            stack.push(start);
+            starts.push(start);
+        }
+        let mut output = Vec::new();
+        let mut end = code.len();
+        while end > 0 {
+            let last = end - 1;
+            if let Some(start) = starts[last]
+                && !matches!(code[last], Constant(_))
+            {
+                output.push(Parameter(uniforms.len()));
+                uniforms.push(Expression(code[start..end].to_vec()));
+                end = start;
+            } else {
+                output.push(code[last]);
+                end = last;
+            }
+        }
+        output.reverse();
+        output
+    }
+
+    fn shader_function(
+        &self,
+        name: &str,
+        uniforms: &mut Vec<Expression>,
+    ) -> Result<String, &'static str> {
+        use std::fmt::Write;
+
+        let mut source = format!(
+            "fn {name}(c: vec2<f32>, z: vec2<f32>, previous: vec2<f32>, iteration: u32) -> vec2<f32> {{\n"
+        );
+        let mut stack = Vec::new();
+        for (index, instruction) in self.extract_uniforms(uniforms).iter().enumerate() {
+            let expression = match *instruction {
+                Instruction::Constant(value) => {
+                    let (real, imaginary) = (value.re as f32, value.im as f32);
+                    if needs_double(value.re) || needs_double(value.im) {
+                        return Err("formula constant needs double precision");
+                    }
+                    format!(
+                        "vec2<f32>(bitcast<f32>({}u), bitcast<f32>({}u))",
+                        real.to_bits(),
+                        imaginary.to_bits()
+                    )
+                }
+                Instruction::Pixel => "c".into(),
+                Instruction::Value => "z".into(),
+                Instruction::Previous => "previous".into(),
+                Instruction::Iteration => "vec2<f32>(f32(iteration), 0.0)".into(),
+                Instruction::Parameter(parameter) => {
+                    let components = if parameter % 2 == 0 { "xy" } else { "zw" };
+                    format!("cfg.params[{}u].{components}", parameter / 2)
+                }
+                Instruction::Unary(op) => {
+                    let value = stack.pop().expect("compiled expression has an operand");
+                    match op {
+                        Unary::Negate => format!("-v{value}"),
+                        Unary::IntegerPower(2) => format!("cmul(v{value}, v{value})"),
+                        Unary::IntegerPower(3) => {
+                            format!("cmul(cmul(v{value}, v{value}), v{value})")
+                        }
+                        Unary::IntegerPower(power) => format!("cipow(v{value}, {power}i)"),
+                        Unary::Abs => format!("vec2<f32>(length(v{value}), 0.0)"),
+                        Unary::AbsComponents => format!("abs(v{value})"),
+                        Unary::Argument => format!("vec2<f32>(phase(v{value}), 0.0)"),
+                        Unary::Conjugate => format!("v{value} * vec2<f32>(1.0, -1.0)"),
+                        Unary::Real => format!("vec2<f32>(v{value}.x, 0.0)"),
+                        Unary::Imaginary => format!("vec2<f32>(v{value}.y, 0.0)"),
+                        Unary::Sin => format!("csin(v{value})"),
+                        Unary::Cos => format!("ccos(v{value})"),
+                        Unary::Exp => format!("cexp(v{value})"),
+                        Unary::Log => format!("clog(v{value})"),
+                        Unary::Sqrt => format!("cpow(v{value}, vec2<f32>(0.5, 0.0))"),
+                    }
+                }
+                Instruction::Binary(op) => {
+                    let right = stack
+                        .pop()
+                        .expect("compiled expression has a right operand");
+                    let left = stack.pop().expect("compiled expression has a left operand");
+                    match op {
+                        Binary::Add => format!("v{left} + v{right}"),
+                        Binary::Subtract => format!("v{left} - v{right}"),
+                        Binary::Multiply => format!("cmul(v{left}, v{right})"),
+                        Binary::Divide => format!("cdiv(v{left}, v{right})"),
+                        Binary::Power => format!("cpow(v{left}, v{right})"),
+                        Binary::Complex => format!("vec2<f32>(v{left}.x, v{right}.x)"),
+                    }
+                }
+            };
+            writeln!(source, "let v{index} = {expression};").unwrap();
+            stack.push(index);
+        }
+        writeln!(source, "return v{};\n}}", stack[0]).unwrap();
+        Ok(source)
+    }
+
+    fn evaluate(&self, inputs: &Inputs<'_>, scratch: &mut Scratch) -> Complex64 {
+        let stack = &mut scratch.0;
+        let mut len = 0;
+        for instruction in &self.0 {
+            let value = match *instruction {
+                Instruction::Constant(value) => value,
+                Instruction::Pixel => inputs.c,
+                Instruction::Value => inputs.z,
+                Instruction::Previous => inputs.previous,
+                Instruction::Iteration => (inputs.iteration as f64).into(),
+                Instruction::Parameter(index) => inputs.parameters[index].into(),
+                Instruction::Unary(op) => {
+                    len -= 1;
+                    op.apply(stack[len])
+                }
+                Instruction::Binary(op) => {
+                    len -= 2;
+                    op.apply(stack[len], stack[len + 1])
+                }
+            };
+            stack[len] = value;
+            len += 1;
+        }
+        stack[0]
+    }
+}
+
+struct Parser<'a, 'b> {
+    source: &'a str,
+    pos: usize,
+    instructions: Vec<Instruction>,
+    names: &'b mut Vec<String>,
+}
+
+impl<'a, 'b> Parser<'a, 'b> {
+    fn compile(source: &'a str, names: &'b mut Vec<String>) -> Result<Expression, String> {
+        if source.len() > MAX_EXPRESSION_BYTES {
+            return Err(format!("Use at most {MAX_EXPRESSION_BYTES} characters."));
+        }
+        if !source.is_ascii() {
+            return Err("Use ASCII in the expression, for example * for multiplication.".into());
+        }
+        let mut parser = Self {
+            source,
+            pos: 0,
+            instructions: Vec::new(),
+            names,
+        };
+        parser.expression(0, 0)?;
+        if parser.peek().is_some() {
+            return Err(parser.error("Unexpected input. Use * for multiplication."));
+        }
+        Ok(Expression(parser.instructions))
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        while self.byte().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.pos += 1;
+        }
+        self.byte()
+    }
+
+    fn byte(&self) -> Option<u8> {
+        self.source.as_bytes().get(self.pos).copied()
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), String> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(self.error(&format!("Expected '{}'.", char::from(byte))))
+        }
+    }
+
+    fn error(&self, message: &str) -> String {
+        let before = &self.source[..self.pos];
+        let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap_or("").len() + 1;
+        format!("line {line}, column {column}. {message}")
+    }
+
+    fn emit(&mut self, instruction: Instruction) -> Result<(), String> {
+        if self.instructions.len() == MAX_OPERATIONS {
+            return Err(self.error("Expression is too complex."));
+        }
+        self.instructions.push(instruction);
+        Ok(())
+    }
+
+    fn expression(&mut self, min_binding: u8, depth: usize) -> Result<(), String> {
+        if depth >= MAX_DEPTH {
+            return Err(self.error("Expression is nested too deeply."));
+        }
+        match self.peek() {
+            Some(b'+' | b'-') => {
+                let negate = self.byte() == Some(b'-');
+                self.pos += 1;
+                self.expression(5, depth + 1)?;
+                if negate {
+                    self.emit(Instruction::Unary(Unary::Negate))?;
+                }
+            }
+            Some(b'(') => {
+                self.pos += 1;
+                self.expression(0, depth + 1)?;
+                self.expect(b')')?;
+            }
+            Some(b'0'..=b'9' | b'.') => self.number()?,
+            Some(byte) if byte.is_ascii_alphabetic() || byte == b'_' => {
+                self.identifier(depth)?;
+            }
+            _ => return Err(self.error("Expected a number, variable, function or parenthesis.")),
+        }
+        while let Some((left, right, op)) = match self.peek() {
+            Some(b'+') => Some((1, 2, Binary::Add)),
+            Some(b'-') => Some((1, 2, Binary::Subtract)),
+            Some(b'*') => Some((3, 4, Binary::Multiply)),
+            Some(b'/') => Some((3, 4, Binary::Divide)),
+            Some(b'^') => Some((7, 7, Binary::Power)),
+            _ => None,
+        } {
+            if left < min_binding {
+                break;
+            }
+            self.pos += 1;
+            let rhs_start = self.instructions.len();
+            self.expression(right, depth + 1)?;
+            if let Binary::Power = op {
+                let exponent = match &self.instructions[rhs_start..] {
+                    [Instruction::Constant(value)] if value.im == 0.0 => small_integer(value.re),
+                    [
+                        Instruction::Constant(value),
+                        Instruction::Unary(Unary::Negate),
+                    ] if value.im == 0.0 => small_integer(-value.re),
+                    _ => None,
+                };
+                if let Some(exponent) = exponent {
+                    self.instructions.truncate(rhs_start);
+                    self.emit(Instruction::Unary(Unary::IntegerPower(exponent)))?;
+                    continue;
+                }
+            }
+            self.emit(Instruction::Binary(op))?;
+        }
+        Ok(())
+    }
+
+    fn digits(&mut self) {
+        while self.byte().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.pos += 1;
+        }
+    }
+
+    fn number(&mut self) -> Result<(), String> {
+        let start = self.pos;
+        self.digits();
+        if self.byte() == Some(b'.') {
+            self.pos += 1;
+            self.digits();
+        }
+        if matches!(self.byte(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.byte(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            self.digits();
+        }
+        let value = self.source[start..self.pos]
+            .parse::<f64>()
+            .map_err(|_| self.error("Invalid number."))?;
+        if !value.is_finite() {
+            return Err(self.error("Number is outside the supported range."));
+        }
+        self.emit(Instruction::Constant(value.into()))
+    }
+
+    fn identifier(&mut self, depth: usize) -> Result<(), String> {
+        let start = self.pos;
+        while self
+            .byte()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            self.pos += 1;
+        }
+        let name = &self.source[start..self.pos];
+        if self.peek() == Some(b'(') {
+            return self.function(name, depth + 1);
+        }
+        let instruction = match name {
+            "c" => Instruction::Pixel,
+            "z" => Instruction::Value,
+            "prev" => Instruction::Previous,
+            "n" => Instruction::Iteration,
+            "i" => Instruction::Constant(Complex64::I),
+            "pi" => Instruction::Constant(std::f64::consts::PI.into()),
+            "e" => Instruction::Constant(std::f64::consts::E.into()),
+            _ => {
+                if name.len() > 24 {
+                    return Err(self.error("Use at most 24 characters in a parameter name."));
+                }
+                let index = match self.names.iter().position(|existing| existing == name) {
+                    Some(index) => index,
+                    None if self.names.len() < MAX_PARAMETERS => {
+                        self.names.push(name.into());
+                        self.names.len() - 1
+                    }
+                    None => return Err(self.error("Use at most eight parameters.")),
+                };
+                Instruction::Parameter(index)
+            }
+        };
+        self.emit(instruction)
+    }
+
+    fn function(&mut self, name: &str, depth: usize) -> Result<(), String> {
+        let unary = match name {
+            "abs" => Some(Unary::Abs),
+            "absxy" => Some(Unary::AbsComponents),
+            "arg" => Some(Unary::Argument),
+            "conj" => Some(Unary::Conjugate),
+            "re" => Some(Unary::Real),
+            "im" => Some(Unary::Imaginary),
+            "sin" => Some(Unary::Sin),
+            "cos" => Some(Unary::Cos),
+            "exp" => Some(Unary::Exp),
+            "log" | "ln" => Some(Unary::Log),
+            "sqrt" => Some(Unary::Sqrt),
+            "complex" => None,
+            _ => return Err(self.error(&format!("Unknown function '{name}'."))),
+        };
+        self.pos += 1; // Opening parenthesis.
+        self.expression(0, depth)?;
+        if unary.is_none() {
+            self.expect(b',')?;
+            self.expression(0, depth)?;
+        }
+        self.expect(b')')?;
+        self.emit(unary.map_or(Instruction::Binary(Binary::Complex), Instruction::Unary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_arithmetic_precedes_shader_rounding() {
+        let mut settings = JULIA.settings();
+        settings.recurrence = "z^2+c+(1.00000001-1)*1e8".into();
+        let program = settings.compile().unwrap();
+        let code = program.recurrence.shader_instructions();
+        assert!(matches!(code[4], Instruction::Constant(x) if (x.re - 1.0).abs() < 1e-7));
+        assert!(settings.snapshot(&program).gpu_program().is_err());
+    }
+
+    #[test]
+    fn gpu_keeps_parameter_arithmetic_in_double_precision_until_upload() {
+        let mut settings = JULIA.settings();
+        settings.seed = "complex(a,b)".into();
+        settings.recurrence = "z^2+c+(a-0.50000001)*1e8".into();
+        settings.parameters[0].value = 0.5;
+        let program = settings.compile().unwrap();
+        let mut formula = settings.snapshot(&program);
+        // This result rounds to an integer. Route to CPU instead of losing detail.
+        assert!(formula.gpu_program().is_err());
+        formula.set_parameter(0, 0.5000000125);
+        let (source, values, _, _) = formula.gpu_program().unwrap();
+        assert!(source.contains("cfg.params[0u].zw"));
+        assert_eq!(values[0][0], 0.5);
+        assert!((values[0][2] - 0.25).abs() < 1e-6);
+        let cached = source.to_owned();
+        formula.set_parameter(0, 0.500000015);
+        let (source, next, _, _) = formula.gpu_program().unwrap();
+        assert_eq!(source, cached);
+        assert!((next[0][2] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn powers_bind_correctly_to_negatives_and_complex_exponents() {
+        let expression =
+            Parser::compile("complex(-2^2 + 2^3^2, 2^-2) + c^i", &mut Vec::new()).unwrap();
+        let inputs = Inputs {
+            c: Complex64::new(-1.0, 0.0),
+            z: Complex64::ZERO,
+            previous: Complex64::ZERO,
+            iteration: 0,
+            parameters: &[0.0; MAX_PARAMETERS],
+        };
+        let value = expression.evaluate(&inputs, &mut Scratch::default());
+        assert!((value.re - (508.0 + (-std::f64::consts::PI).exp())).abs() < 1e-12);
+        assert!((value.im - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn edited_expressions_keep_parameter_settings_by_name() {
+        let mut settings = JULIA.settings();
+        settings.compile().unwrap();
+        settings.parameters[0].value = -0.74;
+        settings.parameters[0].min = -0.8;
+        settings.seed = "complex(b, shift) + c".into();
+        settings.recurrence = "z^2 + a + b*prev".into();
+        let program = settings.compile().unwrap();
+        let names: Vec<_> = settings
+            .parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["b", "shift", "a"]);
+        assert_eq!(settings.parameters[2].min, -0.8);
+        let formula = settings.snapshot(&program);
+        assert_eq!(formula.parameter(2), Some(-0.74));
+        assert_eq!(formula.parameter(3), None);
+    }
+
+    #[test]
+    fn invalid_drafts_report_the_field_and_position() {
+        let mut settings = JULIA.settings();
+        settings.recurrence = "z^2 +\nunsupported(c)".into();
+        let Err(error) = settings.compile() else {
+            panic!("unsupported function compiled");
+        };
+        assert!(error.contains("Next value"));
+        assert!(error.contains("line 2"));
+        assert!(error.contains("unsupported"));
+    }
+
+    #[test]
+    fn all_example_formulas_compile_with_their_slider_defaults() {
+        for example in EXAMPLES {
+            assert!(example.settings().compile().is_ok(), "{}", example.name);
+        }
+    }
+}

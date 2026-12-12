@@ -1,0 +1,657 @@
+use crate::fixed::Fixed;
+use crate::formula::{Formula, Scratch};
+use num_complex::Complex64 as Complex;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+pub const BASE_SPAN: f64 = 3.2;
+pub const MAX_ZOOM: f64 = 200.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Backend {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl Backend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct View {
+    pub re: Fixed,
+    pub im: Fixed,
+    /// log10 of the magnification relative to the initial viewport height.
+    pub zoom: f64,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            re: Fixed::parse("-0.5").unwrap(),
+            im: Fixed::zero(),
+            zoom: 0.0,
+        }
+    }
+}
+
+impl View {
+    pub fn span(&self) -> f64 {
+        BASE_SPAN * 10_f64.powf(-self.zoom)
+    }
+
+    pub fn translate(&mut self, re: f64, im: f64) {
+        // Keep a valid fixed-point centre, even for an extreme pan or cursor zoom.
+        for (coordinate, delta) in [(&mut self.re, re), (&mut self.im, im)] {
+            if delta.is_finite() {
+                let next = coordinate.add(&Fixed::from_f64(delta));
+                if next.to_f64().abs() < 1_000_000.0 {
+                    *coordinate = next;
+                }
+            }
+        }
+    }
+
+    pub fn zoom_at(&mut self, new_zoom: f64, x_from_center: f64, y_from_center: f64) {
+        let old_span = self.span();
+        self.zoom = new_zoom.clamp(0.0, MAX_ZOOM);
+        let change = old_span - self.span();
+        self.translate(x_from_center * change, y_from_center * change);
+    }
+
+    pub fn interpolate(&self, other: &Self, amount: f64) -> Self {
+        let amount = amount.clamp(0.0, 1.0);
+        Self {
+            re: self.re.interpolate(&other.re, amount),
+            im: self.im.interpolate(&other.im, amount),
+            zoom: self.zoom + (other.zoom - self.zoom) * amount,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RenderRequest {
+    pub generation: u64,
+    pub view: View,
+    pub formula: Option<Formula>,
+    pub width: usize,
+    pub height: usize,
+    pub max_iterations: u32,
+    /// Samples per axis. The total is `samples * samples`.
+    pub samples: usize,
+}
+
+pub const PRECISION_ERROR: &str = "Adjacent pixels overlap at this centre. Reduce zoom or use a camera-relative expression such as (c - 999999).";
+
+impl RenderRequest {
+    fn needs_relative(&self) -> bool {
+        let extent = self.view.re.to_f64().abs().max(self.view.im.to_f64().abs());
+        self.formula.is_some()
+            && self.view.span() / ((self.height.max(1) * self.samples.max(1)) as f64)
+                < 2.0 * f64::EPSILON * extent
+    }
+
+    pub fn check_precision(&self) -> Result<(), String> {
+        if self.needs_relative()
+            && self
+                .formula
+                .as_ref()
+                .and_then(|f| f.relative_to(&self.view))
+                .is_none()
+        {
+            return Err(PRECISION_ERROR.into());
+        }
+        Ok(())
+    }
+}
+
+pub struct Rendered {
+    pub generation: u64,
+    pub width: usize,
+    pub height: usize,
+    pub samples: usize,
+    pub values: Vec<f32>,
+    pub preview: bool,
+    pub elapsed: Duration,
+    pub renderer: String,
+}
+
+pub fn render_on(
+    backend: Backend,
+    request: &RenderRequest,
+    current: &AtomicU64,
+    preview: bool,
+) -> Option<Rendered> {
+    if backend == Backend::Gpu {
+        match crate::gpu::render(request, current, preview) {
+            Ok(image) => return image,
+            Err(reason) => {
+                let mut image = render(request, current, preview)?;
+                image.renderer = format!("{} ({reason})", image.renderer);
+                return Some(image);
+            }
+        }
+    }
+    render(request, current, preview)
+}
+
+fn reference_orbit(
+    view: &View,
+    max_iterations: u32,
+    generation: u64,
+    current: &AtomicU64,
+) -> Option<Vec<Complex>> {
+    let mut re = Fixed::zero();
+    let mut im = Fixed::zero();
+    let mut orbit = Vec::with_capacity(max_iterations as usize + 1);
+    orbit.push(Complex::default());
+    for n in 0..max_iterations {
+        if n & 63 == 0 && current.load(Ordering::Relaxed) != generation {
+            return None;
+        }
+        let next_re = re.mul(&re).sub(&im.mul(&im)).add(&view.re);
+        let next_im = re.mul(&im).twice().add(&view.im);
+        re = next_re;
+        im = next_im;
+        let point = Complex {
+            re: re.to_f64(),
+            im: im.to_f64(),
+        };
+        orbit.push(point);
+        // Keep a little orbit beyond the usual escape circle; pixels that are
+        // still bounded can then rebase to the beginning if necessary.
+        if point.re * point.re + point.im * point.im > 256.0 {
+            break;
+        }
+    }
+    Some(orbit)
+}
+
+fn smooth_escape(n: u32, magnitude_squared: f64) -> f32 {
+    let magnitude = magnitude_squared.sqrt();
+    (n as f64 + 1.0 - magnitude.ln().log2()).max(0.0) as f32
+}
+
+fn direct(re: f64, im: f64, max: u32, generation: u64, current: &AtomicU64) -> f32 {
+    // Exact analytic rejection for the main cardioid and period-two bulb.
+    let q = (re - 0.25) * (re - 0.25) + im * im;
+    if q * (q + re - 0.25) <= 0.25 * im * im || (re + 1.0).powi(2) + im * im <= 0.0625 {
+        return -1.0;
+    }
+    let (mut x, mut y) = (0.0_f64, 0.0_f64);
+    for n in 0..max {
+        if n & 255 == 0 && current.load(Ordering::Relaxed) != generation {
+            return -1.0;
+        }
+        let next_x = x * x - y * y + re;
+        y = 2.0 * x * y + im;
+        x = next_x;
+        let squared = x * x + y * y;
+        if squared > 256.0 {
+            return smooth_escape(n + 1, squared);
+        }
+    }
+    -1.0
+}
+
+fn perturb(dc: Complex, orbit: &[Complex], max: u32, generation: u64, current: &AtomicU64) -> f32 {
+    let mut delta = Complex::default();
+    let mut index = 0_usize;
+    for n in 0..=max {
+        if n & 255 == 0 && current.load(Ordering::Relaxed) != generation {
+            return -1.0;
+        }
+        let mut reference = orbit[index];
+        let z = Complex {
+            re: reference.re + delta.re,
+            im: reference.im + delta.im,
+        };
+        let squared = z.re * z.re + z.im * z.im;
+        if squared > 256.0 {
+            return smooth_escape(n, squared);
+        }
+
+        if n == max {
+            break;
+        }
+
+        // `hypot` avoids underflow when offsets are around 1e-178, where
+        // comparing their squared magnitudes would silently compare zeros.
+        if index + 1 >= orbit.len() || z.re.hypot(z.im) < delta.re.hypot(delta.im) {
+            delta = z;
+            index = 0;
+            reference = orbit[0];
+        }
+        let next_re = (2.0 * reference.re + delta.re) * delta.re
+            - (2.0 * reference.im + delta.im) * delta.im
+            + dc.re;
+        let next_im = (2.0 * reference.re + delta.re) * delta.im
+            + (2.0 * reference.im + delta.im) * delta.re
+            + dc.im;
+        delta = Complex {
+            re: next_re,
+            im: next_im,
+        };
+        index += 1;
+    }
+    -1.0
+}
+
+pub fn render(request: &RenderRequest, current: &AtomicU64, preview: bool) -> Option<Rendered> {
+    if current.load(Ordering::Relaxed) != request.generation {
+        return None;
+    }
+    let start = Instant::now();
+    let width = request.width.max(1);
+    let height = request.height.max(1);
+    let samples = request.samples.max(1);
+    let per_pixel = samples * samples;
+    let mut values = vec![-1.0_f32; width * height * per_pixel];
+    let span = request.view.span();
+    let deep = request.formula.is_none() && request.view.zoom >= 9.0;
+    let orbit = if deep {
+        Some(reference_orbit(
+            &request.view,
+            request.max_iterations,
+            request.generation,
+            current,
+        )?)
+    } else {
+        None
+    };
+    let relative = if request.needs_relative() {
+        Some(request.formula.as_ref()?.relative_to(&request.view)?)
+    } else {
+        None
+    };
+    let formula = relative.as_ref().or(request.formula.as_ref());
+    let (center_re, center_im) = if relative.is_some() {
+        (0., 0.)
+    } else {
+        (request.view.re.to_f64(), request.view.im.to_f64())
+    };
+    values
+        .par_chunks_mut(width * per_pixel)
+        .enumerate()
+        .for_each_init(Scratch::default, |scratch, (y, row)| {
+            if current.load(Ordering::Relaxed) != request.generation {
+                return;
+            }
+            for x in 0..width {
+                if x & 31 == 0 && current.load(Ordering::Relaxed) != request.generation {
+                    return;
+                }
+                for sy in 0..samples {
+                    for sx in 0..samples {
+                        let px = x as f64 + (sx as f64 + 0.5) / samples as f64;
+                        let py = y as f64 + (sy as f64 + 0.5) / samples as f64;
+                        let dc = Complex {
+                            re: (px - width as f64 * 0.5) / height as f64 * span,
+                            im: (height as f64 * 0.5 - py) / height as f64 * span,
+                        };
+                        row[x * per_pixel + sy * samples + sx] = match (formula, &orbit) {
+                            (Some(formula), _) => formula.escape(
+                                Complex::new(center_re + dc.re, center_im + dc.im),
+                                request.max_iterations,
+                                request.generation,
+                                current,
+                                scratch,
+                            ),
+                            (None, Some(reference)) => perturb(
+                                dc,
+                                reference,
+                                request.max_iterations,
+                                request.generation,
+                                current,
+                            ),
+                            (None, None) => direct(
+                                center_re + dc.re,
+                                center_im + dc.im,
+                                request.max_iterations,
+                                request.generation,
+                                current,
+                            ),
+                        };
+                    }
+                }
+            }
+        });
+    if current.load(Ordering::Relaxed) != request.generation {
+        return None;
+    }
+    Some(Rendered {
+        generation: request.generation,
+        width,
+        height,
+        samples,
+        values,
+        preview,
+        elapsed: start.elapsed(),
+        renderer: if relative.is_some() {
+            "CPU · camera-relative double precision"
+        } else if deep {
+            "CPU · fixed-point reference"
+        } else {
+            "CPU · double precision"
+        }
+        .into(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Palette {
+    Ember,
+    Ocean,
+    Aurora,
+    Classic,
+    Custom,
+}
+
+impl Palette {
+    pub const ALL: [Self; 5] = [
+        Self::Ember,
+        Self::Ocean,
+        Self::Aurora,
+        Self::Classic,
+        Self::Custom,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ember => "Ember",
+            Self::Ocean => "Ocean",
+            Self::Aurora => "Aurora",
+            Self::Classic => "Classic",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn preset_stops(self) -> &'static [[u8; 3]] {
+        match self {
+            Self::Ember | Self::Custom => &[
+                [12, 7, 32],
+                [65, 20, 82],
+                [159, 42, 61],
+                [239, 117, 56],
+                [255, 211, 135],
+            ],
+            Self::Ocean => &[
+                [5, 13, 35],
+                [14, 42, 102],
+                [13, 124, 154],
+                [84, 215, 210],
+                [219, 249, 235],
+            ],
+            Self::Aurora => &[
+                [12, 8, 33],
+                [53, 29, 117],
+                [130, 65, 183],
+                [86, 201, 162],
+                [226, 243, 170],
+            ],
+            Self::Classic => &[
+                [0, 7, 30],
+                [32, 74, 135],
+                [121, 180, 204],
+                [250, 245, 223],
+                [208, 116, 47],
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColourSettings {
+    pub palette: Palette,
+    pub phase: f32,
+    pub density: f32,
+    pub brightness: f32,
+    pub interior: [u8; 3],
+    pub custom: Vec<[u8; 3]>,
+}
+
+impl Default for ColourSettings {
+    fn default() -> Self {
+        Self {
+            palette: Palette::Ember,
+            phase: 0.0,
+            density: 1.0,
+            brightness: 1.0,
+            interior: [5, 6, 14],
+            custom: Palette::Ember.preset_stops().to_vec(),
+        }
+    }
+}
+
+/// Map every sub-sample to colour before averaging, so edges remain accurate.
+pub fn colourise(rendered: &Rendered, colours: &ColourSettings) -> Vec<u8> {
+    let n = rendered.samples * rendered.samples;
+    let stops = if colours.palette == Palette::Custom && colours.custom.len() >= 2 {
+        &colours.custom[..]
+    } else {
+        colours.palette.preset_stops()
+    };
+    let mut rgba = vec![0_u8; rendered.width * rendered.height * 4];
+    rgba.par_chunks_mut(4)
+        .zip(rendered.values.par_chunks(n))
+        .for_each(|(pixel, values)| {
+            let mut sum = [0.0_f32; 3];
+            for &value in values {
+                let rgb = if value < 0.0 || !value.is_finite() {
+                    colours.interior.map(|channel| channel as f32)
+                } else {
+                    let t = value * colours.density * 0.025 + colours.phase;
+                    let scaled = t.rem_euclid(1.0) * stops.len() as f32;
+                    let i = (scaled.floor() as usize).min(stops.len() - 1);
+                    let next = (i + 1) % stops.len();
+                    let f = scaled - i as f32;
+                    [0, 1, 2].map(|channel| {
+                        stops[i][channel] as f32 * (1.0 - f) + stops[next][channel] as f32 * f
+                    })
+                };
+                for channel in 0..3 {
+                    sum[channel] += (rgb[channel] * colours.brightness).clamp(0.0, 255.0);
+                }
+            }
+            for channel in 0..3 {
+                pixel[channel] = (sum[channel] / n as f32).round() as u8;
+            }
+            pixel[3] = 255;
+        });
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_deep_iteration_and_immediate_escape_are_coloured() {
+        let generation = AtomicU64::new(1);
+        let view = View {
+            re: Fixed::parse("0.25961").unwrap(),
+            zoom: 9.0,
+            ..Default::default()
+        };
+        let orbit = reference_orbit(&view, 32, 1, &generation).unwrap();
+        let score = perturb(Complex::ZERO, &orbit, 32, 1, &generation);
+        assert!(score > 0.0);
+        assert_eq!(score, direct(view.re.to_f64(), 0.0, 32, 1, &generation));
+        assert!(direct(100.0, 0.0, 32, 1, &generation) >= 0.0);
+    }
+
+    fn fixed_escape(re: Fixed, im: Fixed, max: u32) -> Option<u32> {
+        let (mut x, mut y) = (Fixed::zero(), Fixed::zero());
+        for n in 1..=max {
+            let nx = x.mul(&x).sub(&y.mul(&y)).add(&re);
+            let ny = x.mul(&y).twice().add(&im);
+            x = nx;
+            y = ny;
+            if x.to_f64().hypot(y.to_f64()) > 16.0 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn perturbation_agrees_with_fixed_point_far_beyond_f64_precision() {
+        let current = AtomicU64::new(1);
+        let view = View {
+            re: Fixed::parse("-2").unwrap(),
+            im: Fixed::zero(),
+            zoom: 180.0,
+        };
+        let orbit = reference_orbit(&view, 400, 1, &current).unwrap();
+        for offset in [-1e-100, 1e-100, -1e-180, 1e-180] {
+            let exact = fixed_escape(view.re.add(&Fixed::from_f64(offset)), view.im.clone(), 400);
+            let got = perturb(
+                Complex {
+                    re: offset,
+                    im: 0.0,
+                },
+                &orbit,
+                400,
+                1,
+                &current,
+            );
+            assert_eq!(
+                got >= 0.0,
+                exact.is_some(),
+                "offset {offset:e}, value {got}"
+            );
+            if let Some(n) = exact {
+                assert!(
+                    (got - n as f32).abs() < 2.0,
+                    "offset {offset:e}: {got} vs {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_zoom_preserves_the_point_beneath_the_pointer() {
+        let mut view = View::default();
+        let (x, y) = (0.37, -0.21);
+        let before_re = view.re.to_f64() + x * view.span();
+        let before_im = view.im.to_f64() + y * view.span();
+        view.zoom_at(3.5, x, y);
+        assert!((view.re.to_f64() + x * view.span() - before_re).abs() < 1e-14);
+        assert!((view.im.to_f64() + y * view.span() - before_im).abs() < 1e-14);
+    }
+
+    #[test]
+    fn cancelled_render_does_not_publish() {
+        let request = RenderRequest {
+            generation: 1,
+            view: View::default(),
+            formula: None,
+            width: 32,
+            height: 32,
+            max_iterations: 100,
+            samples: 1,
+        };
+        assert!(render(&request, &AtomicU64::new(2), false).is_none());
+    }
+
+    #[test]
+    fn upstream_deep_sample_produces_non_uniform_detail() {
+        let request = RenderRequest {
+            generation: 1,
+            view: crate::app::deep_preset(),
+            formula: None,
+            width: 32,
+            height: 24,
+            max_iterations: 30_000,
+            samples: 1,
+        };
+        let image = render(&request, &AtomicU64::new(1), false).unwrap();
+        let escaped: Vec<f32> = image.values.into_iter().filter(|v| *v >= 0.0).collect();
+        assert!(
+            escaped.len() > 500,
+            "deep preset should not be a blank image"
+        );
+        let min = escaped.iter().copied().reduce(f32::min).unwrap();
+        let max = escaped.iter().copied().reduce(f32::max).unwrap();
+        assert!(
+            max - min > 100.0,
+            "deep preset should contain visible variation"
+        );
+    }
+
+    #[test]
+    fn supersampling_averages_colours_not_iteration_counts() {
+        let frame = Rendered {
+            generation: 1,
+            width: 1,
+            height: 1,
+            samples: 2,
+            values: vec![2.0, 8.0, 22.0, -1.0],
+            preview: false,
+            elapsed: Duration::ZERO,
+            renderer: "CPU".into(),
+        };
+        let colours = ColourSettings::default();
+        let actual = colourise(&frame, &colours);
+        let mut totals = [0_u32; 3];
+        for value in &frame.values {
+            let single = Rendered {
+                samples: 1,
+                values: vec![*value],
+                ..frame_for_test()
+            };
+            let rgb = colourise(&single, &colours);
+            for i in 0..3 {
+                totals[i] += rgb[i] as u32;
+            }
+        }
+        for i in 0..3 {
+            assert!((actual[i] as i32 - (totals[i] as f32 / 4.0).round() as i32).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn custom_palette_and_interior_colour_reach_the_output() {
+        let frame = Rendered {
+            generation: 1,
+            width: 2,
+            height: 1,
+            samples: 1,
+            values: vec![0.0, -1.0],
+            preview: false,
+            elapsed: Duration::ZERO,
+            renderer: "CPU".into(),
+        };
+        let colours = ColourSettings {
+            palette: Palette::Custom,
+            phase: 0.25,
+            brightness: 0.5,
+            interior: [20, 40, 60],
+            custom: vec![[200, 0, 0], [0, 0, 200]],
+            ..Default::default()
+        };
+        let pixels = colourise(&frame, &colours);
+        assert_eq!(&pixels[..4], &[50, 0, 50, 255]);
+        assert_eq!(&pixels[4..], &[10, 20, 30, 255]);
+    }
+
+    fn frame_for_test() -> Rendered {
+        Rendered {
+            generation: 1,
+            width: 1,
+            height: 1,
+            samples: 1,
+            values: vec![],
+            preview: false,
+            elapsed: Duration::ZERO,
+            renderer: "CPU".into(),
+        }
+    }
+}

@@ -1,0 +1,125 @@
+# Mandelbrot Studio
+
+An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](https://github.com/Divetoxx/Mandelbrot/releases/tag/v6.1.0). It draws a quick preview while you move and then refines the image in the background. The generated image is a mathematical escape-time visualization; pixels that have not escaped by the selected iteration limit are shown dark, not proven to be members of the set.
+
+## Run
+
+On Windows, launch `target\release\mandelbrot-studio.exe`, or build and run with a recent Rust toolchain:
+
+```powershell
+cargo run --release
+```
+
+Select **CPU** or **GPU** under **Fractal processor** in **Detail** or **Video Export**. The selection applies to the live canvas and video frames. The canvas reports the processor that rendered the image, including the reason when the GPU selection falls back to the CPU. Choose the FFmpeg H.264 encoder separately. PNG export is built in.
+
+## Appearance
+
+Open the theme menu in the top bar and choose **Golden Orbit** for gold accents with two side panels or **Tidal Bloom** for a teal theme with tabbed controls. Set **Background opacity** from 0 to 100%. The mirrored pattern appears only behind the controls. **Left** and **Right** toggle the panels. Narrow windows show one side at a time. Appearance settings are kept locally across launches. Windows uses installed Roboto and Roboto Mono fonts, with the bundled UI fonts as fallbacks.
+
+## Controls
+
+- Use the horizontal and vertical pan sliders, or drag the image to pan. Pan slider handles return to the centre when released, so they can move any distance; movement follows the current zoom and preserves deep-zoom precision. Scroll over the image to zoom towards the pointer.
+- Set the logarithmic zoom with the slider or the `10^` number. As the zoom increases, the slider's range expands. Magnification is relative to the initial image height.
+- Choose a preset from **Jump to a location**. All nine original deep samples use coordinates published with v6.1.0; demanding locations may require increasing the iteration slider.
+- Increase **Iterations** to reveal detail in difficult regions. Increase **Render size** for a sharper image, or enable supersampling for smoother edges; both increase render time.
+- Adjust the antialiasing slider to choose from 1×1 through 8×8 samples per pixel.
+- Change the palette, shift, band density, brightness, or interior colour without recalculating the fractal. **Create palette from current** lets you add, remove, and edit colour stops using RGB sliders. **Animate colours** rotates the cached palette; its speed slider sets cycles per second, with zero stopping the movement.
+- Open **My saved presets** to name and save your current coordinates, palette and detail settings for reuse. Presets are stored locally in `%APPDATA%\Mandelbrot Studio\presets.json` on Windows.
+- Open **Precise coordinates** to paste decimal real and imaginary coordinates and apply them. Drag the **↔** handle next to either value to adjust it at the current zoom; the sensitivity slider controls how far it moves per pixel. Unapplied text is preserved until applied or replaced with **Use current**.
+- **PNG** saves the completed render to `Pictures\Mandelbrot Studio`. Pause playback and wait for the full preview to finish. The button saves the displayed pixels, including the visible colour phase, in the background at the preview resolution. PNG results appear separately from project and video messages.
+
+The preview may use fewer iterations than the requested final render. Rapid changes cancel obsolete work. Rendering is paused when the window is minimized; it resumes when restored. Live rendering quality is capped at 1600 × 1200 pixels; 8×8 supersampling uses 64 independent sub-samples per pixel and can be substantially slower and more memory-intensive.
+
+## Create a fractal formula
+
+Expand **Formula editor** and enable **Use custom formula**. **Initial z** defines the starting value for each pixel. **Next z** defines the expression applied at every iteration. For example, choose **Julia** or enter `c` as **Initial z** and `z^2 + complex(a, b)` as **Next z**. The editor creates sliders for `a` and `b`. Open **Slider ranges** to set their minimum and maximum.
+
+Use `c` for the pixel's complex coordinate, `z` for the current value, `prev` for the previous value and `n` for the iteration starting at zero. In the initial expression, `z` and `prev` are zero. The editor supports `+ - * / ^`, parentheses, scientific notation, constants `i`, `pi` and `e`, and the functions shown under **Formula syntax**. Up to eight other names become real-valued sliders. Write `a + b*i` or `complex(a, b)` to build a complex parameter from two sliders.
+
+Complex `log` and `sqrt` use their principal values. [Complex function reference](https://docs.rs/num-complex/0.4.6/num_complex/struct.Complex.html)
+
+The canvas refreshes as you type and drag. It keeps the last valid image when an expression is incomplete and highlights the error in the editor. The **Escape radius** slider sets the threshold for colouring escaped pixels. Julia, Multibrot, Burning Ship, Tricorn and Phoenix Julia are among the starting examples. **My saved presets** saves the expressions, parameter values and ranges along with the view and colours.
+
+Open **Formula generator** to choose a Mandelbrot or Julia setup, a power, an orbit transformation and optional feedback from the previous step. For Julia you can also set the real and imaginary parts of the added constant. **Generate formula** puts the resulting expressions in the editor and renders them on the canvas. Hover over the controls and examples for short explanations, or open **Math help** for a walkthrough of how pixels get their colours.
+
+Custom formulas support magnification up to `10^10`. Select a built-in location or turn off **Use custom formula** to return to the Mandelbrot renderer.
+
+Open **Variation gallery** to render six thumbnails from the active custom formula. The built-in Mandelbrot view starts the gallery with a Julia formula. Set a **Seed** and **Variation strength**, then click **Generate**. The same base, seed and strength reproduce the same slider values. Hover over a thumbnail to see its parameters. **Pin** keeps a thumbnail when you generate another set, **Use** loads it onto the canvas, and **Save preset** keeps the formula, seed and strength in **My saved presets**.
+
+## Save and recover a project
+
+Open **Project** to save or reopen a `.mandelbrot` file with the precise view and camera captures, formula draft, palette, timeline, playhead, render processor and video settings. Use **Project → Recover autosave** to choose a recent recovery file. Windows stores each editing session separately under `%APPDATA%\Mandelbrot Studio\Recovery`. Opening another project, loading a saved preset or closing a window with unsaved edits offers Save, Discard and Cancel. Autosave validates recovery data before replacing the last good copy. If another window changes the same project, use **Save As** with a different name to keep your own version. A small .lock file beside each saved project coordinates writes between windows. Projects use the FFmpeg executable configured on the current machine.
+
+### Editing and recovery
+
+**Edit → Undo** and **Redo** cover the last 48 project edits. Use Ctrl+Z and Ctrl+Y outside text fields. One slider drag counts as one edit. Scrubbing alone does not fill the history. Opening a different project starts a new history. Undo can restore the editor state before loading a preset, but it does not delete exported files or change the saved preset library.
+
+Autosave stores unfinished coordinate text separately from the last valid view. Select **Apply** to use the draft or **Use current** to replace it with the current centre. Setting live colour speed to zero keeps the visible palette phase for saved projects, presets and the start of a video.
+
+If an example, generated formula or gallery choice replaces a formula with keyframes, choose which tracks to transfer. **Keep matching names** connects tracks with identical names. Check the meaning of each variable before applying. **Detach all** starts the new formula without animation. **Edit → Remap keyframes** lets you change assignments after typing a rule. A diamond and frame value identify sliders overridden by keyframes.
+
+## Animate formula parameters
+
+Use **Timeline** in the top bar. Press Tab to focus a track, Left or Right to select adjacent keys, and Home or End to jump to the first or last key. A ring marks selected diamonds. Selecting another track by its label clears the previous selection.
+
+1. Load or create a formula with named parameters and open **Timeline**. Each parameter has its own row.
+2. Scrub to a frame and select a row. Drag its value slider to set a key there. **Add key** holds the interpolated value at that moment. **Key live value** copies that slider from the Formula editor, and **Key all live values** captures every live parameter together.
+3. Click a diamond to jump to it or drag it to move it. Hold **Ctrl** or **Shift** while clicking to select several diamonds, then drag any selected diamond to move the group. Use **Undo** and **Redo** to step through edits. Set **Linear**, **Ease in/out** or **Hold** as the track default. Use **Segment** on the selected key to change how it moves towards the next key.
+4. Scrub or press **Play** to see the animation on the canvas with the export's camera path, palette speed and aspect ratio. **Back to live** returns to the editable view. Playback may skip frames to keep up with the clock when a formula is slow to render.
+
+Set duration and FPS under **Export video**. Keys keep their relative place in the clip when you change those settings. If a key falls between frames, selecting it previews the nearest output frame. The slider still edits the exact key, and **Frame value** shows the value used by the preview and export. Save a named preset to keep the formula, its keys and the timeline's timing together.
+
+## Inspect a frame
+
+Set the output resolution, detail and timing under **Export video**, then move the playhead. **Inspect → Full-resolution frame** renders the chosen frame with the exact camera, formula parameters, palette and sampling settings used for export. It works without FFmpeg. The inspector keeps a still of that frame until you render again.
+
+**Inspect → Compare CPU / GPU** renders both versions in sequence. Click a feature to centre both images there, use **Detail** to magnify the same region and **Fit** to reset. The percentage measures pixels with any colour difference across the whole image. If GPU rendering needs CPU fallback, the inspector shows why. **Save full PNG** saves the original frame at output resolution even when viewing a crop.
+
+## Export a video
+
+1. Select **Export video** on the top bar. Your current palette and interior colour are captured when you start the export.
+2. For a colour animation or a zoom around the current centre, leave the camera captures clear and adjust **Zoom change** and **Colour speed**. Zoom change is in powers of ten; colour speed is in palette cycles per second and can be negative.
+3. For a custom camera path, navigate to the desired start and select **Capture start**, then navigate to the desired end and select **Capture end**. The video interpolates the exact stored coordinates and zoom between them. **Clear start** or **Clear end** switches that endpoint back to its default.
+4. Set duration, FPS, even output width and height, encoder, quality and encoder detail. Iterations and antialiasing match the live view by default; clear **Match live iterations and antialiasing** to set separate export values. **Copy live detail settings** also copies the current colour-animation speed.
+5. Check the FFmpeg executable and output path, then select **Export video with FFmpeg**. FFmpeg is found on `PATH` by default; you can also enter the path to `ffmpeg.exe`. Output defaults to `Videos\Mandelbrot Studio`.
+6. Before encoding, the app tests a frame with the chosen FFmpeg encoder, checks free space and shows the destination, frame count and checkpoint compatibility. GPU checks use a small sample at the requested scale on the first, middle and last frames. Detail and processor requirements can change between those samples. Review the settings and choose **Start export**.
+
+The storage figure is the uncompressed size of all checkpoint pixels. PNG compression, previously saved frames, filesystem overhead and the final MP4 affect actual space requirements. Both draft and final exports need a valid MP4 path.
+
+With a custom formula active, export uses the formula and keyframes at the moment you start the job. Any parameter with no keyframes uses its live value. The video uses the same interpolation as the timeline and renders every frame at the chosen quality and dimensions.
+
+- **Draft MP4** renders the same clip with a smaller frame size, up to 15 FPS, and one sample per pixel. It uses a separate filename ending in `-draft.mp4` for the first draft.
+- **Estimate time** measures up to three frames at the selected settings. Adding FFmpeg encoding and writing checkpoints increases the total time.
+- Enable **Save frame checkpoints** before starting a resumable export. **Pause export** keeps the completed lossless frames in a `.mp4.frames` folder beside the output. New checkpointed exports include `resume.mandelbrot` with the original camera, formula, animation and export settings. Choose **Resume original export** and open that file to continue while keeping your current edits open. The app verifies the renderer revision and a CRC32 checksum of each cached frame. It renders missing or damaged frames again. Checkpoints from the previous renderer cannot be mixed with new frames. Select **Fresh render under new name** to keep the previous files and start again using the captured settings. Save edited projects outside the frames folder. **Save As** protects the resume file and export metadata. Checkpoints stay on disk after export and can take considerable space.
+
+The app supports H.264 via FFmpeg's `libx264` software encoder or `h264_nvenc` NVIDIA encoder. The encoder must be available in the selected FFmpeg build; NVIDIA encoding also requires a working supported driver and GPU. Lower quality numbers mean higher quality, except NVIDIA's value `0` selects its automatic setting. Output uses the widely compatible `yuv420p` format and has no audio.
+
+Exports continue when the window is minimised and stop when the application closes. Choose **Generate a new output name** to make a second video with the same settings. The supported output limit is 3840 × 2160, 120 FPS, 300 seconds, and 8×8 sampling, with a 1536 MiB limit on the sample buffer. A colour-only animation at a fixed location reuses its fractal calculation.
+
+## Precision and performance
+
+The CPU uses double-precision iteration at lower magnifications. For the built-in Mandelbrot at `10^9` it switches to a reference orbit computed in 832-bit fixed-point arithmetic, with double-precision perturbations and rebasing for each pixel. Coordinates retain their fixed-point precision while panning and zooming. The built-in zoom control reaches `10^200`.
+
+The GPU runs the fractal iterations in a WebGPU compute shader at single precision, which can change fine boundary details. The CPU evaluates expressions made solely of parameters and constants in double precision before sending their results to the GPU. The app falls back to the CPU when a result needs extra precision, the pixel spacing requires more precision, the iteration limit exceeds 8192, or hardware compute is unavailable. Resolution, antialiasing and zoom all affect when that fallback occurs.
+
+At large coordinates the CPU can evaluate a translated pixel term such as (c - 999999) relative to the centre before converting to double precision. If the expression cannot distinguish adjacent pixels, lower the zoom or rewrite the term relative to the centre.
+
+This is an experimental deep-zoom implementation. Finite precision, floating-point perturbations, a single reference, and a finite iteration limit can still produce errors or missing detail. Rebasing reduces a class of problems but does not prove every pixel is correct; there is no automatic multi-reference glitch repair. Some deep locations will need much more time and a higher iteration limit than the interactive preview. The original v6.1.0 uses a 1000-bit MPFR reference, a 500,000-iteration limit, an approximate iteration-skipping scheme and 8×8 supersampling; this app supports the same maximum iteration setting but does not claim equivalent speed or image quality at its deepest presets. See [RESEARCH.md](RESEARCH.md) for the mathematical and implementation comparison.
+
+## Verification
+
+The standard suite runs headlessly. Running all tests, including ignored tests, requires FFmpeg with libx264 on PATH and a hardware compute adapter. The full suite includes escape-threshold comparisons, checkpoint compatibility, UI interaction, settings persistence, export preflight and cancellation checks.
+
+```powershell
+cargo test --release --locked
+cargo test --release --locked -- --include-ignored
+cargo run --release -- --render-sample overview.png
+cargo run --release -- --render-sample deep.png deep
+cargo run --release -- --export-test sample.mp4 zoom
+cargo run --release -- --render-sample julia.png julia
+cargo run --release -- --compare-renderers
+cargo run --release -- --export-test formula.mp4 formula gpu
+cargo run --release -- --export-test draft-example.mp4 formula gpu draft
+```
+
+The sample commands run without opening a window. The tests compare selected perturbation results at `1e-100` and `1e-180` offsets against independent high-precision per-pixel iteration, check precise coordinate handling and cursor-centred zooming, and verify cancellation. These are useful checks, not exhaustive proof for every deep location.

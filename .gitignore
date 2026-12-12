@@ -1,0 +1,14 @@
+/target/
+/target-video/
+*.mp4
+*.frames/
+*.png
+*.mandelbrot
+*.mandelbrot.lock
+*.pdb
+*.exe
+*.lnk
+.env
+.env.*
+/.vscode/
+/.idea/

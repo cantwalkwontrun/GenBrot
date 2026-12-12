@@ -1,0 +1,280 @@
+//! Single-precision compute renderer for ordinary zooms. The CPU owns deep zooms.
+
+use crate::fractal::{RenderRequest, Rendered};
+use std::collections::VecDeque;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+const WORKGROUP: u32 = 64;
+const NATIVE_SHADER: &str = "
+const NATIVE: bool = true;
+fn initial(c: vec2<f32>, z: vec2<f32>, previous: vec2<f32>, iteration: u32) -> vec2<f32> {
+    return vec2<f32>(0.0);
+}
+fn next_value(c: vec2<f32>, z: vec2<f32>, previous: vec2<f32>, iteration: u32) -> vec2<f32> {
+    return cmul(z, z) + c;
+}";
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Config {
+    shape: [u32; 4],
+    space: [f32; 4],
+    chunk: [u32; 4],
+    parameters: crate::formula::Uniforms,
+}
+
+struct ComputeDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    name: String,
+    failed: Arc<AtomicBool>,
+    pipelines: Mutex<VecDeque<(String, wgpu::ComputePipeline)>>,
+}
+
+impl ComputeDevice {
+    fn open() -> Result<Self, String> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|error| format!("GPU unavailable: {error}"))?;
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return Err("no hardware compute adapter".into());
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Fractal compute"),
+            ..Default::default()
+        }))
+        .map_err(|error| format!("GPU device unavailable: {error}"))?;
+        let failed = Arc::new(AtomicBool::new(false));
+        let device_lost = Arc::clone(&failed);
+        device.set_device_lost_callback(move |_, reason| {
+            eprintln!("Fractal compute device lost: {reason}");
+            device_lost.store(true, Ordering::Relaxed);
+        });
+        let device_failed = Arc::clone(&failed);
+        device.on_uncaptured_error(Arc::new(move |error| {
+            eprintln!("Fractal compute error: {error}");
+            device_failed.store(true, Ordering::Relaxed);
+        }));
+        Ok(Self {
+            device,
+            queue,
+            name: info.name,
+            failed,
+            pipelines: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn pipeline(&self, program: &str) -> Result<wgpu::ComputePipeline, String> {
+        let mut pipelines = self.pipelines.lock().map_err(|e| e.to_string())?;
+        if let Some((_, pipeline)) = pipelines.iter().find(|(source, _)| source == program) {
+            return Ok(pipeline.clone());
+        }
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let source = format!("{}\n{program}", include_str!("fractal.wgsl"));
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Fractal iteration"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Fractal iteration"),
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            eprintln!("Fractal shader validation: {error}");
+            return Err("formula shader could not compile".into());
+        }
+        if pipelines.len() == 16 {
+            pipelines.pop_front();
+        }
+        pipelines.push_back((program.to_owned(), pipeline.clone()));
+        Ok(pipeline)
+    }
+
+    fn buffer(&self, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    }
+}
+
+static GPU: OnceLock<Result<ComputeDevice, String>> = OnceLock::new();
+
+pub fn render(
+    request: &RenderRequest,
+    current: &AtomicU64,
+    preview: bool,
+) -> Result<Option<Rendered>, String> {
+    dispatch(request, current, preview, false)
+}
+
+// Exercise one workgroup at the actual output scale. The samples are discarded.
+pub fn probe(request: &RenderRequest, current: &AtomicU64) -> String {
+    match dispatch(request, current, true, true) {
+        Ok(Some(tile)) => tile.renderer,
+        Ok(None) => "Cancelled".into(),
+        Err(reason) => format!("CPU fallback ({reason})"),
+    }
+}
+
+fn dispatch(
+    request: &RenderRequest,
+    current: &AtomicU64,
+    preview: bool,
+    probe: bool,
+) -> Result<Option<Rendered>, String> {
+    let started = Instant::now();
+    let cancelled = || current.load(Ordering::Relaxed) != request.generation;
+    if cancelled() {
+        return Ok(None);
+    }
+    let (width, height, samples) = (
+        request.width.max(1),
+        request.height.max(1),
+        request.samples.max(1),
+    );
+    let centre = [request.view.re.to_f64(), request.view.im.to_f64()];
+    let span = request.view.span();
+    let biggest =
+        centre[0].abs().max(centre[1].abs()).max(1.0) + span * width as f64 / height as f64;
+    let pixel_step = span / (height as f64 * samples as f64);
+    if pixel_step < biggest * f64::from(f32::EPSILON) * 2.0 {
+        return Err("zoom needs higher precision".into());
+    }
+    if request.max_iterations > 8192 {
+        return Err("iteration limit exceeds the GPU range".into());
+    }
+    let (program, parameters, radius, ops) = match &request.formula {
+        Some(formula) => formula.gpu_program()?,
+        None => (NATIVE_SHADER, [[0.0; 4]; 64], 256.0, 1),
+    };
+    let gpu = GPU
+        .get_or_init(ComputeDevice::open)
+        .as_ref()
+        .map_err(Clone::clone)?;
+    if gpu.failed.load(Ordering::Relaxed) {
+        return Err("compute device is unavailable".into());
+    }
+    let pipeline = gpu.pipeline(program)?;
+    let total = u32::try_from(width * height * samples * samples)
+        .map_err(|_| "too many samples for GPU".to_owned())?;
+    let total = if probe { total.min(WORKGROUP) } else { total };
+    // Bound kernel work so cancellation can be checked between readbacks.
+    let weight = 1 + ops as u32 / 6;
+    let capacity = (24_000_000 / request.max_iterations.max(1) / weight)
+        .clamp(512, 262_144)
+        .min(total);
+    let bytes = u64::from(capacity) * 4;
+    let output = gpu.buffer(
+        bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let readback = gpu.buffer(
+        bytes,
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+    );
+    let uniform = gpu.buffer(
+        std::mem::size_of::<Config>() as u64,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    );
+    let bindings = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: output.as_entire_binding(),
+            },
+        ],
+    });
+    let mut config = Config {
+        shape: [
+            width as u32,
+            height as u32,
+            samples as u32,
+            request.max_iterations,
+        ],
+        space: [centre[0] as f32, centre[1] as f32, span as f32, radius],
+        chunk: [0; 4],
+        parameters,
+    };
+    let mut values = Vec::with_capacity(total as usize);
+    for first in (0..total).step_by(capacity as usize) {
+        if cancelled() {
+            return Ok(None);
+        }
+        let count = (total - first).min(capacity);
+        config.chunk = [first, count, 0, 0];
+        gpu.queue
+            .write_buffer(&uniform, 0, bytemuck::bytes_of(&config));
+        let mut commands = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = commands.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
+        }
+        let used = u64::from(count) * 4;
+        commands.copy_buffer_to_buffer(&output, 0, &readback, 0, used);
+        let submitted = gpu.queue.submit([commands.finish()]);
+        let slice = readback.slice(..used);
+        let (send, receive) = mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |status| {
+            let _ = send.send(status);
+        });
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submitted),
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .map_err(|e| format!("GPU readback failed: {e}"))?;
+        receive
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| "GPU readback callback timed out".to_owned())?
+            .map_err(|e| format!("GPU readback failed: {e}"))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU mapping failed: {e}"))?;
+        values.extend_from_slice(bytemuck::cast_slice(&mapped));
+        drop(mapped);
+        readback.unmap();
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(Rendered {
+        generation: request.generation,
+        width: if probe { total as usize } else { width },
+        height: if probe { 1 } else { height },
+        samples: if probe { 1 } else { samples },
+        values,
+        preview,
+        elapsed: started.elapsed(),
+        renderer: format!("GPU · {} · single precision", gpu.name),
+    }))
+}
