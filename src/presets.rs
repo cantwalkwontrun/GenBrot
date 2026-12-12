@@ -216,7 +216,7 @@ mod tests {
         tracks.set_interpolation("a", crate::timeline::Interpolation::Hold);
         custom.timeline = Some(SavedTimeline {
             fps: 24,
-            seconds: 5,
+            seconds: 5.0,
             tracks,
         });
         save(&path, &[preset.clone(), custom]).unwrap();

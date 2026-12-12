@@ -17,7 +17,131 @@ fn space(bytes: u64) -> String {
     }
 }
 
+impl CheckedJob {
+    pub(super) fn storage_warning(&self) -> bool {
+        self.report
+            .available
+            .is_none_or(|free| free < self.report.checkpoint_bytes.saturating_add(64 << 20))
+    }
+    fn show_report(&mut self, ui: &mut egui::Ui, warn: bool) {
+        let check = &self.report;
+        let options = &self.request.options;
+        ui.label(check.destination.display().to_string());
+        ui.separator();
+        ui.label(format!(
+            "{} × {}  ·  {} fps  ·  {} frames  ·  {:.2} s",
+            options.width,
+            options.height,
+            options.fps,
+            check.frames,
+            options.output_seconds()
+        ));
+        if options.active_blend() > 0 {
+            ui.label(format!("Loop blend · {} frames", options.active_blend()));
+        }
+        if options.repeat_count > 1 || options.ping_pong {
+            ui.label(format!(
+                "{} source frames  ·  {} × {}",
+                options.timing().frames(),
+                options.repeat_count,
+                if options.ping_pong {
+                    "ping-pong"
+                } else {
+                    "forward"
+                }
+            ));
+        }
+        ui.label(format!("{} encoder test passed", check.encoder));
+        for processor in &check.processors {
+            ui.small(processor);
+        }
+        ui.label(format!("Checkpoints   {}", check.cache));
+        if options.checkpoints {
+            ui.label(format!(
+                "{} of raw frame data before PNG compression",
+                space(check.checkpoint_bytes)
+            ));
+        }
+        let free = check
+            .available
+            .map(space)
+            .unwrap_or_else(|| "Unknown".into());
+        ui.label(format!("Free space   {free}"));
+        ui.small(
+            "Allow extra space for the MP4. The frame estimate includes previously saved frames.",
+        );
+        if warn {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Available space may be insufficient.",
+            );
+            ui.checkbox(&mut self.accept_size, "Continue with this storage estimate");
+        }
+        if let Some(message) = &check.problem {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+    }
+}
+
 impl Studio {
+    pub(super) fn repeat_controls(&mut self, ui: &mut egui::Ui) {
+        let options = &mut self.video_options;
+        ui.label("Repeat count (total plays)");
+        ui.add(egui::Slider::new(
+            &mut options.repeat_count,
+            1..=crate::timeline::MAX_REPEATS,
+        ))
+        .on_hover_text("One plays the animation once. The timeline and MP4 use the same count.");
+        ui.checkbox(&mut options.ping_pong, "Ping-pong")
+            .on_hover_text("Reverse the camera, colour motion and formula keys on the return trip. Turning points play once per cycle.");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Target length");
+            ui.add(
+                egui::DragValue::new(&mut self.fit_target)
+                    .range(0.001..=12000.)
+                    .speed(0.1)
+                    .suffix(" s"),
+            );
+            if ui
+                .button("Fit to duration")
+                .on_hover_text(
+                    "Set the closest whole-frame duration using this frame rate and repeat count.",
+                )
+                .clicked()
+            {
+                options.fit_duration(self.fit_target);
+            }
+        });
+        if !options.ping_pong && options.timing().frames() > 1 {
+            ui.label("Loop blend (frames)");
+            let last = options.timing().last_frame();
+            ui.add(egui::Slider::new(&mut options.blend_frames, 0..=last).logarithmic(true))
+                .on_hover_text("Fade the final frames towards the first image. Zero keeps the original ending.");
+        }
+        ui.small(format!(
+            "Complete video  ·  {:.2} s  ·  {} frames",
+            options.output_seconds(),
+            options.output_frames()
+        ));
+        if options.ping_pong && options.timing().frames() < 3 {
+            ui.small("Use at least three forward frames for a visible return trip.");
+        }
+        if options.output_frames() > options.timing().frames() && !options.checkpoints {
+            ui.small("Enable checkpoints to reuse frames on repeat plays.");
+        }
+        if ui
+            .add_enabled(
+                self.formula.can_render()
+                    && self.inspect.pending.is_none()
+                    && self.active_video.is_none(),
+                egui::Button::new("Compare first and last frames"),
+            )
+            .clicked()
+        {
+            self.inspect_frames(ui.ctx(), false, true);
+        }
+    }
+
     pub(super) fn confirm_export(&mut self, ctx: &egui::Context, job: CheckedJob) {
         self.run_video(ctx, job.job, job.request, job.snapshot, false);
     }
@@ -26,45 +150,36 @@ impl Studio {
         let Some(mut ready) = self.checked.take() else {
             return;
         };
-        let check = &ready.report;
-        let options = &ready.request.options;
         let mut start = false;
         let mut fresh = false;
         let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::unique("preflight")).show(ctx, |ui| {
+        let accent = self.appearance.theme.accent();
+        let surface = ctx.global_style().visuals.window_fill;
+        let response = self.themed_modal(ctx, "preflight").show(ctx, |ui| {
             ui.set_width(470.);
-            ui.heading("Review video export");
-            ui.label(check.destination.display().to_string());
-            ui.separator();
-            ui.label(format!(
-                "{} × {}  ·  {} fps  ·  {} frames  ·  {} s",
-                options.width, options.height, options.fps, check.frames, options.seconds
-            ));
-            ui.label(format!("{} encoder test passed", check.encoder));
-            for processor in &check.processors {
-                ui.small(processor);
-            }
-            ui.label(format!("Checkpoints   {}",check.cache));
-            if options.checkpoints {
-                ui.label(format!("{} of raw frame data before PNG compression",space(check.checkpoint_bytes)));
-            }
-            let free=check.available.map(space).unwrap_or_else(||"Unknown".into());
-            ui.label(format!("Free space   {free}"));
-            ui.small("Allow extra space for the MP4. The frame estimate includes previously saved frames.");
-            let warn=check.available.is_none_or(|free|free < check.checkpoint_bytes.saturating_add(64<<20));
-            if warn {
-                ui.colored_label(Color32::YELLOW,"Available space may be insufficient.");
-                ui.checkbox(&mut ready.accept_size,"Continue with this storage estimate");
-            }
-            if let Some(message)=&check.problem {
-                ui.colored_label(Color32::LIGHT_RED,message);
-            }
+            ui.horizontal(|ui| {
+                brand_icon(ui, 30.);
+                ui.label(
+                    RichText::new("Review video export")
+                        .size(17.)
+                        .strong()
+                        .color(accent),
+                );
+            });
+            ui.add_space(7.);
+            let warn = ready.storage_warning();
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 190.).max(80.))
+                .show(ui, |ui| ready.show_report(ui, warn));
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                let allowed=check.problem.is_none() && (!warn || ready.accept_size);
-                start=ui.add_enabled(allowed,egui::Button::new("Start export")).clicked();
-                fresh=ui.button("Fresh render under new name").clicked();
-                cancel=ui.button("Cancel").clicked();
+                let allowed = ready.report.problem.is_none() && (!warn || ready.accept_size);
+                let label = RichText::new("Start export").strong().color(surface);
+                start = ui
+                    .add_enabled(allowed, egui::Button::new(label).fill(accent))
+                    .clicked();
+                fresh = ui.button("Fresh render under new name").clicked();
+                cancel = ui.button("Cancel").clicked();
             });
         });
         if start {
@@ -87,6 +202,9 @@ impl Studio {
             self.run_video(ctx, ready.job, ready.request, ready.snapshot, true);
         } else if !cancel && !response.should_close() {
             self.checked = Some(ready);
+        } else if self.queue.checked() {
+            self.queue.finish("Skipped at export review");
+            ctx.request_repaint();
         }
     }
 }
@@ -100,9 +218,21 @@ struct Study {
     info: String,
     images: Vec<Image>,
     difference: Option<f64>,
+    compare_processors: bool,
 }
 
 impl Study {
+    fn endpoints(request: VideoRequest, control: &VideoControl) -> Result<Self, String> {
+        let last = request.options.output_frames() - 1;
+        let mut start = Self::render(request.clone(), 0, false, control)?;
+        let mut end = Self::render(request, last, false, control)?;
+        start.info = "Loop boundary · final output colours, including any blend".into();
+        start.images[0].renderer.insert_str(0, "First · ");
+        end.images[0].renderer.insert_str(0, "Last · ");
+        start.images.append(&mut end.images);
+        Ok(start)
+    }
+
     fn render(
         mut request: VideoRequest,
         frame: u32,
@@ -111,14 +241,15 @@ impl Study {
     ) -> Result<Self, String> {
         video::validate_render(&request)?;
         let timing = request.timing();
-        let pos = timing.position(frame);
+        let source = request.options.repeats().source(timing, frame);
+        let pos = timing.position(source);
         let colours = request.frame_colours(pos);
         let (_, formula) = request.geometry_at(pos);
         let mut info = format!(
             "Frame {} / {}  ·  {:.4} s  ·  {} × {}  ·  {} iterations  ·  {}×{} samples  ·  phase {:.6}",
             frame + 1,
-            timing.frames(),
-            timing.seconds_at(pos),
+            request.options.output_frames(),
+            f64::from(frame) / f64::from(timing.fps),
             request.options.width,
             request.options.height,
             request.options.iterations,
@@ -130,6 +261,10 @@ impl Study {
             for (name, value) in formula.evaluated_parameters() {
                 info.push_str(&format!("  ·  {name} = {value}"));
             }
+        }
+        let weight = request.options.blend_weight(source);
+        if weight > 0.0 {
+            info.push_str(&format!("  ·  {:.1}% first frame", weight * 100.));
         }
         let mut images = Vec::new();
         let mut difference = None;
@@ -144,8 +279,21 @@ impl Study {
                 return Err("Cancelled".into());
             }
             request.backend = backend;
-            let rendered = request.render_frame(pos, control)?;
-            let rgba = fractal::colourise(&rendered, &colours);
+            let mut rendered = request.render_frame(pos, control)?;
+            let mut rgba = fractal::colourise(&rendered, &colours);
+            drop(std::mem::take(&mut rendered.values));
+            if weight > 0. {
+                let start = crate::timeline::Position::START;
+                let first = request.render_frame(start, control)?;
+                video::blend(
+                    &mut rgba,
+                    &fractal::colourise(&first, &request.frame_colours(start)),
+                    weight,
+                );
+                if !first.renderer.starts_with("GPU") && rendered.renderer.starts_with("GPU") {
+                    rendered.renderer = format!("Mixed · first frame {}", first.renderer);
+                }
+            }
             if let Some(cpu) = images.first() {
                 let cpu: &Image = cpu;
                 if rendered.renderer.starts_with("GPU") {
@@ -182,6 +330,7 @@ impl Study {
             info,
             images,
             difference,
+            compare_processors: compare,
         })
     }
 }
@@ -227,6 +376,10 @@ impl Studio {
     }
 
     fn start_inspection(&mut self, ctx: &egui::Context, compare: bool) {
+        self.inspect_frames(ctx, compare, false);
+    }
+
+    fn inspect_frames(&mut self, ctx: &egui::Context, compare: bool, endpoints: bool) {
         if self.coordinate_dirty && !self.apply_coordinate_inputs() {
             self.video_status = "Apply valid coordinates before inspecting a frame.".into();
             return;
@@ -236,7 +389,7 @@ impl Studio {
         };
         self.timeline.pause();
         let request = self.video_request(formula);
-        let frame = request.timing().frame(self.timeline.position);
+        let frame = self.timeline.output_frame(request.timing());
         let control = Arc::new(VideoControl::new());
         let worker = control.clone();
         let context = ctx.clone();
@@ -248,7 +401,11 @@ impl Studio {
         match std::thread::Builder::new()
             .name("frame-inspector".into())
             .spawn(move || {
-                let _ = tx.send(Study::render(request, frame, compare, &worker));
+                let _ = tx.send(if endpoints {
+                    Study::endpoints(request, &worker)
+                } else {
+                    Study::render(request, frame, compare, &worker)
+                });
                 context.request_repaint();
             }) {
             Ok(_) => self.inspect.pending = Some((control, rx)),
@@ -315,7 +472,7 @@ impl Studio {
                 ui.label(&study.info);
                 if let Some(delta) = study.difference {
                     ui.label(format!("{delta:.3}% of output pixels differ in colour"));
-                } else if study.images.len() == 2 {
+                } else if study.compare_processors {
                     ui.colored_label(
                         Color32::YELLOW,
                         "GPU fell back to CPU. See the reason below.",
@@ -409,7 +566,7 @@ mod tests {
         studio.formula.load(Some(JULIA.settings()));
         studio.video_options.width = 128;
         studio.video_options.height = 96;
-        studio.video_options.seconds = 1;
+        studio.video_options.seconds = 1.0;
         studio.video_options.fps = 5;
         studio.iterations = 64;
         studio
@@ -419,6 +576,65 @@ mod tests {
             .unwrap();
         studio.video_request(studio.formula.active().unwrap())
     }
+    #[test]
+    fn loop_boundary_inspector_compares_final_pixels() {
+        let mut request = sample();
+        let control = VideoControl::new();
+        let raw = Study::endpoints(request.clone(), &control).unwrap();
+        assert!(raw.images[0].frame.rgba != raw.images[1].frame.rgba);
+        request.options.blend_frames = 3;
+        request.options.repeat_count = 3;
+        let closed = Study::endpoints(request, &control).unwrap();
+        assert!(closed.images[0].frame.rgba == closed.images[1].frame.rgba);
+    }
+    #[test]
+    fn inspector_maps_reverse_frames_to_the_export_palette_and_keys() {
+        let mut request = sample();
+        request.options.repeat_count = 2;
+        request.options.ping_pong = true;
+        let control = VideoControl::new();
+        let forward = Study::render(request.clone(), 2, false, &control).unwrap();
+        let reverse = Study::render(request, 14, false, &control).unwrap();
+        assert!(reverse.info.contains("Frame 15 / 16"));
+        assert!(reverse.info.contains("2.8000 s"));
+        assert!(forward.images[0].frame.rgba == reverse.images[0].frame.rgba);
+    }
+
+    #[test]
+    fn compatible_checkpoints_resume_with_the_latest_repeat_and_encoder_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let studio = Studio::with_context(&egui::Context::default());
+        let mut snapshot = studio.project_snapshot();
+        snapshot.video.checkpoints = true;
+        snapshot.video.output = dir.path().join("clip.mp4").to_string_lossy().into_owned();
+        snapshot.video.ffmpeg = dir
+            .path()
+            .join("unavailable-ffmpeg")
+            .to_string_lossy()
+            .into_owned();
+        let view = SavedView::from(&studio.view);
+        snapshot.camera_start = Some(view.clone());
+        snapshot.camera_end = Some(view);
+        let path = dir.path().join("clip.mp4.frames/resume.mandelbrot");
+        for count in [1, 3] {
+            snapshot.video.repeat_count = count;
+            snapshot.video.ping_pong = count > 1;
+            snapshot.video.quality = count * 5;
+            let request = snapshot.checkpoint_request().unwrap();
+            let result = video::export(
+                &request,
+                Some(&snapshot),
+                Arc::new(VideoControl::new()),
+                |_| {},
+            );
+            assert!(result.unwrap_err().contains("Could not start FFmpeg"));
+            let loaded = Project::read(&path).unwrap();
+            assert_eq!(loaded.video.repeat_count, count);
+            assert_eq!(loaded.video.ping_pong, count > 1);
+            assert_eq!(loaded.video.quality, count * 5);
+        }
+    }
+
     #[test]
     fn inspector_matches_export_at_the_chosen_frame() {
         let request = sample();
@@ -482,6 +698,69 @@ mod tests {
     }
 
     #[test]
+    fn long_paths_keep_preflight_actions_visible_at_minimum_window_size() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_context(&ctx);
+        let mut request = sample();
+        request.options.repeat_count = 2;
+        request.options.ping_pong = true;
+        studio.checked = Some(Box::new(CheckedJob {
+            job: VideoJob::Export,
+            request,
+            snapshot: None,
+            report: video::Preflight {
+                destination: std::path::PathBuf::from(format!(
+                    "{}clip.mp4",
+                    "nested folder/".repeat(150)
+                )),
+                frames: 16,
+                available: Some(1 << 30),
+                checkpoint_bytes: 0,
+                cache: "Off".into(),
+                encoder: "H.264".into(),
+                problem: None,
+                processors: vec!["CPU".into()],
+            },
+            accept_size: false,
+        }));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+        let mut draw = || {
+            crate::app::headless(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |_| studio.show_check(&ctx),
+            )
+        };
+        let _ = draw();
+        let _ = draw();
+        let frame = draw();
+        for label in ["Start export", "Fresh render under new name", "Cancel"] {
+            assert!(frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == label &&
+                    rect.contains_rect(t.visual_bounding_rect()) && shape.clip_rect.contains_rect(t.visual_bounding_rect()))
+            }), "Missing or clipped {label}");
+        }
+    }
+
+    #[test]
+    fn failed_encoder_probe_cleans_up_its_temporary_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = sample();
+        request.options.output = dir.path().join("probe.mp4").to_string_lossy().into_owned();
+        request.options.ffmpeg = dir
+            .path()
+            .join("missing-ffmpeg")
+            .to_string_lossy()
+            .into_owned();
+        let result = video::Preflight::check(&request, &VideoControl::new());
+        assert!(matches!(result, Err(ref error) if error.contains("Could not start FFmpeg")));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     #[ignore = "requires FFmpeg with libx264"]
     fn preflight_reports_space_and_checks_real_encoder_without_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -489,12 +768,15 @@ mod tests {
         let file = dir.path().join("probe.mp4");
         request.options.output = file.to_string_lossy().into_owned();
         request.options.checkpoints = true;
+        request.options.repeat_count = 2;
+        request.options.ping_pong = true;
         let checked = video::Preflight::check(&request, &VideoControl::new()).unwrap();
         assert!(checked.available.unwrap() > 0);
-        assert_eq!(checked.frames, 5);
+        assert_eq!(checked.frames, 16);
         assert_eq!(checked.processors.len(), 3);
         assert_eq!(checked.checkpoint_bytes, 128 * 96 * 4 * 5);
         assert!(!file.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         assert!(checked.problem.is_none());
     }
 }
@@ -508,7 +790,8 @@ fn headless_inspector_uploads_the_finished_image_and_exposes_its_controls() {
     s.start_inspection(&ctx, false);
     let deadline = Instant::now() + Duration::from_secs(5);
     let draw = |s: &mut Studio| {
-        ctx.run_ui(
+        crate::app::headless(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

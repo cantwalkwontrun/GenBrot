@@ -138,6 +138,17 @@ pub fn probe(request: &RenderRequest, current: &AtomicU64) -> String {
     }
 }
 
+pub const MAX_ITERATIONS: u32 = 8192;
+
+// Solve the single-precision spacing guard for log10 zoom at this centre.
+// The horizontal extent contributes to the largest representable coordinate.
+pub fn zoom_limit(view: &crate::fractal::View, width: usize, height: usize, samples: usize) -> f64 {
+    let largest = view.re.to_f64().abs().max(view.im.to_f64().abs()).max(1.);
+    let margin = 2.0 * f64::from(f32::EPSILON) * samples.max(1) as f64;
+    let span = crate::fractal::BASE_SPAN * (1. - margin * width.max(1) as f64);
+    (span.max(0.) / (margin * height.max(1) as f64 * largest)).log10()
+}
+
 fn dispatch(
     request: &RenderRequest,
     current: &AtomicU64,
@@ -156,13 +167,10 @@ fn dispatch(
     );
     let centre = [request.view.re.to_f64(), request.view.im.to_f64()];
     let span = request.view.span();
-    let biggest =
-        centre[0].abs().max(centre[1].abs()).max(1.0) + span * width as f64 / height as f64;
-    let pixel_step = span / (height as f64 * samples as f64);
-    if pixel_step < biggest * f64::from(f32::EPSILON) * 2.0 {
+    if request.view.zoom > zoom_limit(&request.view, width, height, samples) {
         return Err("zoom needs higher precision".into());
     }
-    if request.max_iterations > 8192 {
+    if request.max_iterations > MAX_ITERATIONS {
         return Err("iteration limit exceeds the GPU range".into());
     }
     let (program, parameters, radius, ops) = match &request.formula {
@@ -277,4 +285,22 @@ fn dispatch(
         elapsed: started.elapsed(),
         renderer: format!("GPU · {} · single precision", gpu.name),
     }))
+}
+
+#[test]
+fn zoom_warning_matches_float_spacing_at_each_sample_size() {
+    let mut view = crate::fractal::View::default();
+    for x in [0., 1.25, 1200.] {
+        view.re = crate::fixed::Fixed::from_f64(x);
+        for samples in [1, 2, 8] {
+            let threshold = zoom_limit(&view, 1920, 1080, samples);
+            for step in [-1e-7, 1e-7] {
+                view.zoom = threshold + step;
+                let span = view.span();
+                let spacing = span / (1080. * samples as f64);
+                let largest = x.max(1.) + span * 1920. / 1080.;
+                assert_eq!(spacing < largest * f64::from(f32::EPSILON) * 2., step > 0.);
+            }
+        }
+    }
 }

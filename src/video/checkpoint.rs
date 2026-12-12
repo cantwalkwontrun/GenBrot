@@ -28,7 +28,11 @@ impl Checkpoints {
             "width": options.width,
             "height": options.height,
             "fps": options.fps,
-            "seconds": options.seconds,
+            "seconds": if options.seconds.fract() == 0.0 {
+                serde_json::json!(options.seconds as u32)
+            } else {
+                serde_json::json!(options.seconds)
+            },
             "iterations": options.iterations,
             "samples": options.samples,
             "colour_speed": options.colour_speed,
@@ -104,16 +108,23 @@ impl Checkpoints {
 
     pub fn save_snapshot(&self, project: &crate::project::Project) -> Result<(), String> {
         let path = self.folder.join("resume.mandelbrot");
-        if !path.exists() {
-            project.write(&path)?;
+        let validate = |mut snapshot: crate::project::Project| -> Result<(), String> {
+            let request = snapshot.checkpoint_request()?;
+            if !snapshot.video.checkpoints
+                || !Self::compatible(&self.folder, &Self::manifest(&request)?)?
+            {
+                return Err("Resume file does not match these frames. Choose a new name.".into());
+            }
+            Ok(())
+        };
+        // Repeat order and encoder settings can change while all source frames
+        // remain compatible. Resume the most recently confirmed export.
+        validate(project.clone())?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            validate(crate::project::Project::read(&path)?)?;
         }
-        let mut saved = crate::project::Project::read(&path)?;
-        let request = saved.checkpoint_request()?;
-        if !saved.video.checkpoints || !Self::compatible(&self.folder, &Self::manifest(&request)?)?
-        {
-            return Err("Resume file does not match these frames. Choose a new name.".into());
-        }
-        Ok(())
+        project.write(&path)?;
+        validate(crate::project::Project::read(&path)?)
     }
 
     fn frame_path(&self, index: u32) -> PathBuf {

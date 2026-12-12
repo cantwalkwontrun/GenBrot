@@ -46,8 +46,19 @@ impl FormulaSettings {
             return Err("Escape radius must be in the range 0.25–1024.".into());
         }
         let mut names = Vec::new();
-        let seed = Parser::compile(&self.seed, &mut names)
+        let mut seed = Parser::compile(&self.seed, &mut names)
             .map_err(|error| format!("Initial value: {error}"))?;
+        // Before the first iteration these inputs are always zero. Bind them
+        // here so shader constant folding, escape checks and checkpoint
+        // fingerprints all see the same seed arithmetic as the CPU evaluator.
+        for op in &mut seed.0 {
+            if matches!(
+                op,
+                Instruction::Value | Instruction::Previous | Instruction::Iteration
+            ) {
+                *op = Instruction::Constant(Complex64::ZERO);
+            }
+        }
         let recurrence = Parser::compile(&self.recurrence, &mut names)
             .map_err(|error| format!("Next value: {error}"))?;
 
@@ -902,6 +913,59 @@ impl<'a, 'b> Parser<'a, 'b> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn computed_seed(seed: &str) -> Formula {
+        let mut settings = JULIA.settings();
+        settings.seed = seed.into();
+        settings.recurrence = "z^2+c".into();
+        settings.escape_radius = 0.4;
+        let program = settings.compile().unwrap();
+        settings.snapshot(&program)
+    }
+
+    #[test]
+    fn seed_uses_the_known_starting_state_before_gpu_rounding() {
+        let literal = computed_seed("0.4");
+        let folded = computed_seed("0 + 0.6 - 0.2");
+        for initial in ["z", "prev", "n"] {
+            let formula = computed_seed(&format!("{initial} + 0.6 - 0.2"));
+            assert_eq!(formula.fingerprint(), folded.fingerprint());
+            assert_eq!(
+                formula.gpu_program().unwrap().0,
+                literal.gpu_program().unwrap().0
+            );
+            assert!(formula.gpu_program().unwrap().0.contains("cmul("));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware compute adapter"]
+    fn computed_initial_value_preserves_gpu_escape_classification() {
+        use crate::fractal::{self, RenderRequest, View};
+        let generation = AtomicU64::new(1);
+        let request = RenderRequest {
+            generation: 1,
+            view: View::default(),
+            formula: Some(computed_seed("z + 0.6 - 0.2")),
+            width: 128,
+            height: 96,
+            max_iterations: 64,
+            samples: 1,
+        };
+        let cpu = fractal::render(&request, &generation, false).unwrap();
+        let gpu = crate::gpu::render(&request, &generation, false)
+            .unwrap()
+            .unwrap();
+        let interior = |values: &[f32]| values.iter().filter(|&&x| x < 0.).count();
+        let expected = interior(&cpu.values);
+        let actual = interior(&gpu.values);
+        eprintln!(
+            "Computed seed, {expected} CPU interior pixels and {actual} on {}",
+            gpu.renderer
+        );
+        assert!(expected > 100);
+        assert!(actual.abs_diff(expected) < 8);
+    }
 
     #[test]
     fn constant_arithmetic_precedes_shader_rounding() {

@@ -1,42 +1,60 @@
+#[cfg(test)]
+use super::Palette;
 use super::{Studio, TEXT_DIM};
-use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Color32, RichText, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Theme {
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+macro_rules! themes {
+    ($($(#[$attr:meta])* $variant:ident $label:literal $base:literal $surface:literal $accent:literal $petals:literal $ripple:literal;)+) => {
+        #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+        pub(super) enum Theme { $($(#[$attr])* $variant,)+ }
+        impl Theme {
+            const ALL: &[Self] = &[$(Self::$variant,)+];
+            fn name(self) -> &'static str {
+                match self { $(Self::$variant => $label,)+ }
+            }
+            pub fn accent(self) -> Color32 {
+                match self { $(Self::$variant => rgb($accent),)+ }
+            }
+            fn base(self) -> Color32 {
+                match self { $(Self::$variant => rgb($base),)+ }
+            }
+            fn surface(self) -> Color32 {
+                match self { $(Self::$variant => rgb($surface),)+ }
+            }
+            fn motif(self) -> (f32, f32) {
+                match self { $(Self::$variant => ($petals, $ripple),)+ }
+            }
+        }
+    };
+}
+
+themes! {
+    // Identity, display name, canvas, surface, accent, petal count and ribbon frequency.
     #[default]
-    GoldenOrbit,
-    TidalBloom,
+    GoldenOrbit   "Golden Orbit"    0x0c0e19 0x191a2a 0xf2ca92 14. 1.56;
+    TidalBloom    "Tidal Bloom"     0x06121a 0x0e242e 0x74e0da  8. 1.10;
+    NeonRain      "Neon Rain"       0x040627 0x1c1a47 0x63faff 18. 3.10;
+    Amethyst      "Amethyst"        0x120e25 0x251d3e 0xc5a4ff  6. 2.20;
+    Sakura        "Sakura"          0x1a0e1a 0x322031 0xffbcca  5. 1.25;
+    Midnight      "Midnight"        0x060f25 0x111f3f 0x8bbcff 16. 2.50;
+    CopperDusk    "Copper Dusk"     0x19100e 0x30201c 0xf9ad7b 10. 0.80;
+    MintForest    "Mint Forest"     0x081711 0x142c23 0x87eab2 12. 1.85;
+    CherryFizz    "Cherry Fizz"     0x1c0914 0x361323 0xff839d  7. 2.90;
+    Starfruit     "Starfruit"       0x0e1609 0x1d2d15 0xccf773  5. 1.70;
+    Glacier       "Glacier"         0x101820 0x1c2a36 0xc0eeff  6. 0.70;
+    Graphite      "Graphite"        0x101113 0x232426 0xe0e2e6 24. 1.40;
+    Ultraviolet   "Ultraviolet"     0x14061f 0x2e1244 0xef9fff  9. 2.70;
+    RetroGold     "Retro Gold"      0x161207 0x2b2516 0xffdd55 12. 3.30;
 }
 
 impl Theme {
-    fn name(self) -> &'static str {
-        match self {
-            Self::GoldenOrbit => "Golden Orbit",
-            Self::TidalBloom => "Tidal Bloom",
-        }
-    }
-    pub fn accent(self) -> Color32 {
-        match self {
-            Self::GoldenOrbit => Color32::from_rgb(242, 202, 146),
-            Self::TidalBloom => Color32::from_rgb(116, 224, 218),
-        }
-    }
-    fn base(self) -> Color32 {
-        match self {
-            Self::GoldenOrbit => Color32::from_rgb(12, 14, 25),
-            Self::TidalBloom => Color32::from_rgb(6, 18, 26),
-        }
-    }
-    fn surface(self) -> Color32 {
-        match self {
-            Self::GoldenOrbit => Color32::from_rgb(25, 26, 42),
-            Self::TidalBloom => Color32::from_rgb(14, 36, 46),
-        }
-    }
-
     pub fn apply(self, ctx: &egui::Context) {
         let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
         let accent = self.accent();
@@ -44,6 +62,9 @@ impl Theme {
         *v = egui::Visuals::dark();
         v.panel_fill = self.base();
         v.window_fill = self.surface();
+        v.window_stroke = Stroke::new(1., self.surface().lerp_to_gamma(accent, 0.32));
+        v.window_corner_radius = 12.into();
+        v.faint_bg_color = self.base().lerp_to_gamma(self.surface(), 0.5);
         v.extreme_bg_color = self.base();
         v.selection.bg_fill = accent.gamma_multiply(0.47);
         v.selection.stroke = Stroke::new(1.5, accent);
@@ -113,6 +134,25 @@ pub(super) struct Appearance {
     pub opacity: u8,
     pub left: bool,
     pub right: bool,
+    // Older preferences coupled tabbed controls to Tidal Bloom.
+    #[serde(default)]
+    tabbed: Option<bool>,
+    #[serde(default = "wheel_default")]
+    pub wheel_percent: u16,
+    #[serde(default = "smoothing_default")]
+    pub smoothing_ms: u16,
+}
+fn wheel_default() -> u16 {
+    100
+}
+fn smoothing_default() -> u16 {
+    36
+}
+
+impl Appearance {
+    fn valid(&self) -> bool {
+        self.opacity <= 100 && (25..=300).contains(&self.wheel_percent) && self.smoothing_ms <= 100
+    }
 }
 impl Default for Appearance {
     fn default() -> Self {
@@ -121,6 +161,9 @@ impl Default for Appearance {
             opacity: 45,
             left: true,
             right: true,
+            tabbed: Some(false),
+            wheel_percent: wheel_default(),
+            smoothing_ms: smoothing_default(),
         }
     }
 }
@@ -142,7 +185,7 @@ impl Appearance {
         std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
-            .filter(|prefs| prefs.opacity <= 100)
+            .filter(Self::valid)
             .unwrap_or_default()
     }
     pub fn save(self) -> Result<(), String> {
@@ -152,8 +195,8 @@ impl Appearance {
         Ok(())
     }
     fn save_to(self, path: &std::path::Path) -> Result<(), String> {
-        if self.opacity > 100 {
-            return Err("Background opacity must be at most 100%.".into());
+        if !self.valid() {
+            return Err("Appearance or zoom preference outside its range.".into());
         }
         let bytes = serde_json::to_vec(&self).map_err(|err| err.to_string())?;
         crate::project::write_atomic(path, &bytes)
@@ -169,7 +212,8 @@ impl Appearance {
 }
 
 // Render only one half. Mirrored UVs keep the ornament symmetric at every window size.
-fn ornament() -> egui::ColorImage {
+fn ornament(theme: Theme) -> egui::ColorImage {
+    let (petals, ripple) = theme.motif();
     let (w, h) = (960, 1080);
     let mut alpha = vec![0f32; w * h];
     let mut point = |x: f32, y: f32, strength: f32| {
@@ -193,7 +237,7 @@ fn ornament() -> egui::ColorImage {
         let k = line as f32 / 47.;
         for i in 0..2200 {
             let t = i as f32 / 2200.;
-            let wave = (TAU * (t * 1.56 + k * 0.23)).sin();
+            let wave = (TAU * (t * ripple + k * 0.23)).sin();
             let x = 1. - (1. - t).powi(2);
             let y = 0.05 + 0.044 * wave * (1. - t) + 0.61 * t.powi(6) + 0.06 * (k - 0.5);
             point(x, y, 0.26);
@@ -203,7 +247,7 @@ fn ornament() -> egui::ColorImage {
     for ring in 0..20 {
         for i in 0..10000 {
             let t = i as f32 / 10000. * TAU;
-            let r = 0.19 + 0.047 * (14. * t + ring as f32 * 0.07).cos() + ring as f32 * 0.005;
+            let r = 0.19 + 0.047 * (petals * t + ring as f32 * 0.07).cos() + ring as f32 * 0.005;
             point(1.04 + r * t.cos(), 0.50 + r * t.sin(), 0.085);
         }
     }
@@ -220,22 +264,35 @@ fn ornament() -> egui::ColorImage {
     egui::ColorImage::new([w, h], pixels)
 }
 
-fn logo(ui: &mut egui::Ui, accent: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.), egui::Sense::hover());
-    for i in 0..12 {
-        let axis = Vec2::angled(TAU * i as f32 / 12.);
-        let points = (0..=32)
-            .map(|j| {
-                let t = TAU * j as f32 / 32.;
-                rect.center() + axis * (11. + 8. * t.cos()) + axis.rot90() * 4. * t.sin()
-            })
-            .collect();
-        ui.painter()
-            .add(egui::Shape::line(points, Stroke::new(0.85, accent)));
+// A full cycle includes the transition from the last stop back to the first.
+// Only two vertices per stop are needed, even when previewing the entire library.
+pub(super) fn swatch(ui: &egui::Ui, rect: egui::Rect, stops: &[[u8; 3]]) {
+    if !ui.is_rect_visible(rect) {
+        return;
     }
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=stops.len() {
+        let [r, g, b] = stops[i % stops.len()];
+        let colour = Color32::from_rgb(r, g, b);
+        let x = rect.left() + rect.width() * (i as f32 / stops.len() as f32);
+        mesh.colored_vertex(pos2(x, rect.top()), colour);
+        mesh.colored_vertex(pos2(x, rect.bottom()), colour);
+        if i > 0 {
+            let j = 2 * (i as u32 - 1);
+            mesh.add_triangle(j, j + 1, j + 2);
+            mesh.add_triangle(j + 1, j + 2, j + 3);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 impl Studio {
+    pub(super) fn tabbed(&self) -> bool {
+        self.appearance
+            .tabbed
+            .unwrap_or(self.appearance.theme == Theme::TidalBloom)
+    }
+
     pub(super) fn backdrop(&mut self, ui: &egui::Ui) {
         let rect = ui.max_rect();
         let theme = self.appearance.theme;
@@ -246,7 +303,7 @@ impl Studio {
         let texture = self.ornament.get_or_insert_with(|| {
             ui.ctx().load_texture(
                 "Mirrored ornament",
-                ornament(),
+                ornament(theme),
                 egui::TextureOptions::LINEAR,
             )
         });
@@ -273,9 +330,9 @@ impl Studio {
 
     fn choose_theme(&mut self, theme: Theme, ctx: &egui::Context) {
         if self.appearance.theme != theme {
+            self.appearance.tabbed = Some(self.tabbed());
             self.appearance.theme = theme;
-            self.appearance.left = true;
-            self.appearance.right = theme == Theme::GoldenOrbit;
+            self.ornament = None;
             theme.apply(ctx);
             ctx.request_repaint();
         }
@@ -293,14 +350,9 @@ impl Studio {
                         ui.spacing_mut().item_spacing.x = 5.;
                         ui.spacing_mut().button_padding.x = 6.;
                     }
-                    logo(ui, accent);
+                    super::brand_icon(ui, 38.);
                     if wide {
-                        ui.label(
-                            RichText::new("Mandelbrot Studio")
-                                .size(22.)
-                                .strong()
-                                .color(accent),
-                        );
+                        ui.label(RichText::new("GenBrot").size(22.).strong().color(accent));
                         ui.add_space(12.);
                     }
                     ui.menu_button("Project", |ui| {
@@ -345,21 +397,35 @@ impl Studio {
                     ui.menu_button("Inspect", |ui| {
                         self.inspection_buttons(ui);
                     });
-                    ui.menu_button(self.appearance.theme.name(), |ui| {
-                        ui.set_min_width(235.);
-                        for theme in [Theme::GoldenOrbit, Theme::TidalBloom] {
-                            if ui
-                                .selectable_label(theme == self.appearance.theme, theme.name())
-                                .clicked()
-                            {
-                                self.choose_theme(theme, ui.ctx());
-                            }
-                        }
+                    ui.menu_button("Themes", |ui| {
+                        egui::Grid::new("theme_choices")
+                            .num_columns(2)
+                            .spacing(vec2(6., 4.))
+                            .show(ui, |ui| {
+                                for (i, &theme) in Theme::ALL.iter().enumerate() {
+                                    let label = RichText::new(format!("●  {}", theme.name()))
+                                        .color(theme.accent());
+                                    let button = egui::Button::selectable(
+                                        self.appearance.theme == theme,
+                                        label,
+                                    );
+                                    if ui.add_sized([142., 29.], button).clicked() {
+                                        self.choose_theme(theme, ui.ctx());
+                                    }
+                                    if i % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
                         ui.separator();
                         ui.label("Background opacity");
                         ui.add(
                             egui::Slider::new(&mut self.appearance.opacity, 0..=100).suffix("%"),
                         );
+                        let mut tabbed = self.tabbed();
+                        if ui.checkbox(&mut tabbed, "Tabbed sidebar").changed() {
+                            self.appearance.tabbed = Some(tabbed);
+                        }
                     });
                     if wide
                         && let Some(name) =
@@ -448,7 +514,7 @@ impl Studio {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().slider_width = 170.;
-                            self.sidebar(ui);
+                            self.sidebar(ui, both && prefs.right);
                         });
                 });
         }
@@ -498,7 +564,11 @@ impl Studio {
                         let title = if let Some(time) =
                             self.displayed.as_ref().and_then(|frame| frame.time)
                         {
-                            format!("Timeline  ·  {time:.2} s")
+                            if self.video_options.ping_pong || self.video_options.repeat_count > 1 {
+                                format!("Source  ·  {time:.2} s")
+                            } else {
+                                format!("Timeline  ·  {time:.2} s")
+                            }
                         } else if self.timeline.preview {
                             "Timeline  ·  Rendering…".into()
                         } else if self.formula.enabled {
@@ -521,9 +591,7 @@ impl Studio {
                             } else {
                                 for (label, step) in [("+", 0.1), ("−", -0.1)] {
                                     if ui.button(label).clicked() {
-                                        self.view.zoom =
-                                            (self.view.zoom + step).clamp(0., self.zoom_limit());
-                                        self.needs_render = true;
+                                        self.zoom_from_centre(step);
                                     }
                                 }
                                 ui.label(format!("10^{:.2} ×", self.view.zoom));
@@ -613,6 +681,9 @@ fn preferences_persist_and_invalid_preferences_preserve_the_last_good_file() {
         opacity: 23,
         left: false,
         right: true,
+        tabbed: Some(true),
+        wheel_percent: 175,
+        smoothing_ms: 18,
     };
     prefs.save_to(&path).unwrap();
     assert!(Appearance::load_from(&path) == prefs);
@@ -625,4 +696,100 @@ fn preferences_persist_and_invalid_preferences_preserve_the_last_good_file() {
         .is_err()
     );
     assert!(Appearance::load_from(&path) == prefs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn themes_migrate_and_preserve_panels_and_opacity() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_context(&ctx);
+        studio.appearance = serde_json::from_str(
+            r#"{"theme":"TidalBloom","opacity":39,"left":false,"right":true}"#,
+        )
+        .unwrap();
+        assert!(studio.tabbed());
+        let mut accents = std::collections::HashSet::new();
+        for &theme in Theme::ALL {
+            studio.choose_theme(theme, &ctx);
+            let bytes = serde_json::to_vec(&studio.appearance).unwrap();
+            let loaded: Appearance = serde_json::from_slice(&bytes).unwrap();
+            assert!(loaded == studio.appearance && loaded.theme == theme);
+            assert!(studio.tabbed() && !loaded.left && loaded.right);
+            assert_eq!(loaded.opacity, 39);
+            assert!(accents.insert(theme.accent()));
+            let visuals = &ctx.style_of(egui::Theme::Dark).visuals;
+            assert_eq!(visuals.window_fill, theme.surface());
+            assert_eq!(visuals.hyperlink_color, theme.accent());
+        }
+        studio.appearance.tabbed = Some(false);
+        studio.choose_theme(Theme::TidalBloom, &ctx);
+        assert!(!studio.tabbed());
+    }
+
+    #[test]
+    fn theme_menu_fits_and_palette_selection_updates_the_preview() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_context(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(850., 600.));
+        let mut draw = |events| {
+            let frames = crate::app::headless(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    studio.toolbar(ui);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_max_width(250.);
+                        studio.palette_browser(ui);
+                    });
+                },
+            );
+            let mut labels = std::collections::HashMap::new();
+            for item in frames.shapes {
+                if let egui::Shape::Text(text) = item.shape {
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    if screen.contains_rect(bounds) && item.clip_rect.intersects(bounds) {
+                        labels.insert(text.galley.job.text.clone(), bounds.center());
+                    }
+                }
+            }
+            labels
+        };
+        let click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        draw(vec![]);
+        let labels = draw(vec![]);
+        draw(click(labels["Themes"]));
+        draw(vec![]);
+        let labels = draw(vec![]);
+        for theme in Theme::ALL {
+            assert!(
+                labels.keys().any(|name| name.ends_with(theme.name())),
+                "{} {labels:?}",
+                theme.name()
+            );
+        }
+        assert!(labels.contains_key("Tabbed sidebar"));
+        draw(click(labels["Themes"]));
+        let labels = draw(vec![]);
+        draw(click(labels["Ember"]));
+        draw(vec![]);
+        let labels = draw(vec![]);
+        draw(click(labels["Ocean"]));
+        assert_eq!(studio.colours.palette, Palette::Ocean);
+        assert!(studio.needs_colour);
+    }
 }

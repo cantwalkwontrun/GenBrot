@@ -31,6 +31,7 @@ impl History {
         // Navigation through an animation is not a project edit.
         let mut comparable = previous.clone();
         comparable.playhead = current.playhead;
+        comparable.repeat_frame = current.repeat_frame;
         comparable.timeline_preview = current.timeline_preview;
         comparable.timeline_open = current.timeline_open;
         comparable.video.ffmpeg.clone_from(&current.video.ffmpeg);
@@ -172,9 +173,19 @@ impl Studio {
         };
         let mut apply = None;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::unique("remap")).show(ctx, |ui| {
+        let accent = self.appearance.theme.accent();
+        let modal = self.themed_modal(ctx, "remap").show(ctx, |ui| {
             ui.set_width(415.);
-            ui.heading("Map animation tracks");
+            ui.horizontal(|ui| {
+                brand_icon(ui, 30.);
+                ui.label(
+                    RichText::new("Map animation tracks")
+                        .size(17.)
+                        .strong()
+                        .color(accent),
+                );
+            });
+            ui.add_space(7.);
             ui.add(egui::Label::new(&map.settings.recurrence).truncate())
                 .on_hover_text(&map.settings.recurrence);
             ui.label("Matching names may have different meanings. Undo restores detached tracks.");
@@ -219,7 +230,15 @@ impl Studio {
             }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(mapped.is_ok(), egui::Button::new("Apply mapping"))
+                    .add_enabled(
+                        mapped.is_ok(),
+                        egui::Button::new(
+                            RichText::new("Apply mapping")
+                                .strong()
+                                .color(ui.visuals().window_fill),
+                        )
+                        .fill(accent),
+                    )
                     .clicked()
                 {
                     apply = mapped.ok();

@@ -346,66 +346,8 @@ pub fn render(request: &RenderRequest, current: &AtomicU64, preview: bool) -> Op
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Palette {
-    Ember,
-    Ocean,
-    Aurora,
-    Classic,
-    Custom,
-}
-
-impl Palette {
-    pub const ALL: [Self; 5] = [
-        Self::Ember,
-        Self::Ocean,
-        Self::Aurora,
-        Self::Classic,
-        Self::Custom,
-    ];
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Ember => "Ember",
-            Self::Ocean => "Ocean",
-            Self::Aurora => "Aurora",
-            Self::Classic => "Classic",
-            Self::Custom => "Custom",
-        }
-    }
-
-    pub fn preset_stops(self) -> &'static [[u8; 3]] {
-        match self {
-            Self::Ember | Self::Custom => &[
-                [12, 7, 32],
-                [65, 20, 82],
-                [159, 42, 61],
-                [239, 117, 56],
-                [255, 211, 135],
-            ],
-            Self::Ocean => &[
-                [5, 13, 35],
-                [14, 42, 102],
-                [13, 124, 154],
-                [84, 215, 210],
-                [219, 249, 235],
-            ],
-            Self::Aurora => &[
-                [12, 8, 33],
-                [53, 29, 117],
-                [130, 65, 183],
-                [86, 201, 162],
-                [226, 243, 170],
-            ],
-            Self::Classic => &[
-                [0, 7, 30],
-                [32, 74, 135],
-                [121, 180, 204],
-                [250, 245, 223],
-                [208, 116, 47],
-            ],
-        }
-    }
-}
+mod palettes;
+pub use palettes::Palette;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColourSettings {
@@ -433,11 +375,7 @@ impl Default for ColourSettings {
 /// Map every sub-sample to colour before averaging, so edges remain accurate.
 pub fn colourise(rendered: &Rendered, colours: &ColourSettings) -> Vec<u8> {
     let n = rendered.samples * rendered.samples;
-    let stops = if colours.palette == Palette::Custom && colours.custom.len() >= 2 {
-        &colours.custom[..]
-    } else {
-        colours.palette.preset_stops()
-    };
+    let stops = colours.palette.stops(&colours.custom);
     let mut rgba = vec![0_u8; rendered.width * rendered.height * 4];
     rgba.par_chunks_mut(4)
         .zip(rendered.values.par_chunks(n))
@@ -448,13 +386,7 @@ pub fn colourise(rendered: &Rendered, colours: &ColourSettings) -> Vec<u8> {
                     colours.interior.map(|channel| channel as f32)
                 } else {
                     let t = value * colours.density * 0.025 + colours.phase;
-                    let scaled = t.rem_euclid(1.0) * stops.len() as f32;
-                    let i = (scaled.floor() as usize).min(stops.len() - 1);
-                    let next = (i + 1) % stops.len();
-                    let f = scaled - i as f32;
-                    [0, 1, 2].map(|channel| {
-                        stops[i][channel] as f32 * (1.0 - f) + stops[next][channel] as f32 * f
-                    })
+                    palettes::sample(stops, t)
                 };
                 for channel in 0..3 {
                     sum[channel] += (rgb[channel] * colours.brightness).clamp(0.0, 255.0);

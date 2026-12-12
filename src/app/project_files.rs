@@ -14,6 +14,7 @@ pub(super) struct ProjectFiles {
     observed: Option<Vec<u8>>,
     due: Option<Instant>,
     playhead: Position,
+    repeat_frame: Option<u32>,
 }
 
 impl Default for ProjectFiles {
@@ -28,6 +29,7 @@ impl Default for ProjectFiles {
             autosave_error: None,
             due: None,
             playhead: Position::START,
+            repeat_frame: None,
         }
     }
 }
@@ -37,6 +39,7 @@ impl ProjectFiles {
         let (path, version) = file.unzip();
         self.disk_version = version;
         self.playhead = snapshot.playhead;
+        self.repeat_frame = snapshot.repeat_frame;
         self.due = None;
         self.autosave_error = None;
         self.observed = serde_json::to_vec(snapshot).ok();
@@ -78,8 +81,10 @@ impl ProjectFiles {
         }
         if moving {
             snapshot.playhead = self.playhead;
+            snapshot.repeat_frame = self.repeat_frame;
         } else {
             self.playhead = snapshot.playhead;
+            self.repeat_frame = snapshot.repeat_frame;
         }
         let Ok(data) = serde_json::to_vec(&snapshot) else {
             return;

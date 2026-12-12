@@ -1,6 +1,6 @@
+use super::dialogue::Decision;
 use super::*;
 use crate::timeline::{Interpolation, Position};
-use rfd::MessageDialogResult;
 
 #[test]
 fn reopen_reads_the_file_after_saving() {
@@ -13,8 +13,9 @@ fn reopen_reads_the_file_after_saving() {
         .save(path.clone(), &studio.project_snapshot())
         .unwrap();
     studio.iterations = 700;
-    studio.change_response = Some(MessageDialogResult::Custom("Save".into()));
     studio.open_project(path.clone(), false);
+    assert!(studio.prompt.is_some());
+    studio.resolve_prompt(&egui::Context::default(), Decision::Save);
     assert_eq!(studio.iterations, 700);
     assert!(!studio.project_files.is_dirty(&studio.project_snapshot()));
     assert!(studio.save_project(false));
@@ -109,11 +110,11 @@ fn loading_presets_respects_cancel_and_saves_animation_before_replacing_it() {
         .observe(studio.project_snapshot(), false, &ctx);
     studio.project_files.flush();
     let keys = studio.timeline.tracks.clone();
-    studio.change_response = Some(MessageDialogResult::Cancel);
     studio.load_user_preset(0);
+    studio.resolve_prompt(&ctx, Decision::Cancel);
     assert_eq!(studio.timeline.tracks, keys);
-    studio.change_response = Some(MessageDialogResult::Yes);
     studio.load_user_preset(0);
+    studio.resolve_prompt(&ctx, Decision::Save);
     assert!(studio.timeline.tracks.is_empty());
     assert_eq!(Project::read(&path).unwrap().tracks, keys);
     assert_eq!(Project::read(&recovery).unwrap().tracks, keys);
@@ -158,8 +159,11 @@ fn navigation_and_invalid_autosaves_preserve_a_readable_recovery() {
 #[test]
 fn off_grid_hold_key_uses_export_frame_for_preview_without_moving_the_key() {
     let mut studio = Studio::with_context(&egui::Context::default());
-    let old = Timing { seconds: 1, fps: 4 };
-    studio.video_options.seconds = 1;
+    let old = Timing {
+        seconds: 1.0,
+        fps: 4,
+    };
+    studio.video_options.seconds = 1.0;
     studio.video_options.fps = 5;
     studio.formula.load(Some(JULIA.settings()));
     studio.timeline.preview = true;
@@ -192,7 +196,7 @@ fn off_grid_hold_key_uses_export_frame_for_preview_without_moving_the_key() {
         studio.requested_timeline_time,
         Some(timing.seconds_at(selected))
     );
-    let rendered = studio
+    let (rendered, _) = studio
         .receiver
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
@@ -312,7 +316,7 @@ fn failed_png_is_visible_alongside_project_and_video_notifications() {
     );
     finish_png(&mut studio, &ctx);
     assert!(studio.png_status.starts_with("Couldn't save PNG"));
-    let output = ctx.run_ui(egui::RawInput::default(), |ui| studio.messages(ui));
+    let output = headless(&ctx, egui::RawInput::default(), |ui| studio.messages(ui));
     for expected in [
         "Couldn't save PNG",
         "Opened test.mandelbrot",
@@ -461,7 +465,8 @@ fn stationary_pointer_does_not_run_away() {
     let ctx = egui::Context::default();
     let mut s = Studio::with_context(&ctx);
     let draw = |s: &mut Studio, events| {
-        ctx.run_ui(
+        headless(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -516,7 +521,7 @@ fn drawing_formula_slider_preserves_every_bit() {
     let mut editor = FormulaEditor::default();
     editor.load(Some(settings));
     let initial = editor.parameters()[0].value;
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let _ = headless(&ctx, egui::RawInput::default(), |ui| {
         editor.show(ui);
     });
     assert_eq!(initial.to_bits(), editor.parameters()[0].value.to_bits());
@@ -533,7 +538,8 @@ fn menus_fit_the_minimum_window_and_remapping_can_be_cancelled() {
         .unwrap();
     s.replace_formula(crate::formula::EXAMPLES[5].settings(), None);
     let draw = |studio: &mut Studio, events| {
-        ctx.run_ui(
+        headless(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -580,4 +586,130 @@ fn menus_fit_the_minimum_window_and_remapping_can_be_cancelled() {
     );
     assert!(s.mapping.is_none());
     assert_eq!(s.formula.draft().recurrence, JULIA.settings().recurrence);
+}
+
+#[test]
+fn project_remembers_the_reverse_pass_and_gallery_does_not_follow_it() {
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_context(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.mandelbrot");
+    studio.video_options.repeat_count = 3;
+    studio.video_options.ping_pong = true;
+    studio.video_options.fps = 8;
+    studio.video_options.seconds = 1.0;
+    studio.timeline.open = true;
+    studio.timeline.preview = true;
+    studio.timeline.set_repeats(&studio.video_options);
+    let timing = studio.video_timing();
+    studio.timeline.position = timing.position(3);
+    studio.timeline.restore_repeat_frame(timing, Some(25));
+    let snapshot = studio.project_snapshot();
+    assert_eq!(snapshot.repeat_frame, Some(25));
+    snapshot.write(&path).unwrap();
+    let mut loaded = Studio::with_context(&ctx);
+    loaded.gallery.open = true;
+    loaded.open_project(path, false);
+    assert!(!loaded.gallery.open && !loaded.gallery.reopen());
+    assert_eq!(loaded.timeline.output_frame(timing), 25);
+    assert_eq!(loaded.timeline.preview_position(timing), timing.position(3));
+    assert!(!loaded.project_files.is_dirty(&loaded.project_snapshot()));
+}
+
+#[test]
+fn failed_project_write_preserves_draft_and_camera() {
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_context(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("camera.mandelbrot");
+    studio
+        .project_files
+        .save(path.clone(), &studio.project_snapshot())
+        .unwrap();
+    let original = studio.view.re.clone();
+    studio.coordinate_re = "0.12345678901234567890123456".into();
+    studio.coordinate_dirty = true;
+    let mut another = Project::read(&path).unwrap();
+    another.scene.iterations += 1;
+    another.write(&path).unwrap();
+    assert!(!studio.save_project(false));
+    assert_eq!(studio.view.re, original);
+    assert!(studio.coordinate_dirty);
+    assert_eq!(studio.coordinate_re, "0.12345678901234567890123456");
+}
+
+#[test]
+fn delete_preset_confirmation_does_not_discard_project_edits() {
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_context(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("presets.json");
+    studio.preset_store = Some(file.clone());
+    studio.preset_name = "Coral".to_string();
+    studio.save_user_preset();
+    studio.iterations = 1200;
+    assert!(!studio.confirm_change(Departure::DeletePreset(0)));
+    studio.resolve_prompt(&ctx, Decision::Cancel);
+    assert_eq!(presets::load(&file).unwrap().len(), 1);
+    assert!(!studio.confirm_change(Departure::DeletePreset(0)));
+    studio.resolve_prompt(&ctx, Decision::Discard);
+    assert!(presets::load(&file).unwrap().is_empty());
+    assert_eq!(studio.iterations, 1200);
+    assert!(studio.project_files.is_dirty(&studio.project_snapshot()));
+}
+
+#[test]
+fn high_colour_speed_survives_video_window_redraw() {
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_context(&ctx);
+    studio.video_options.colour_speed = 0.85;
+    let _ = headless(&ctx, egui::RawInput::default(), |ui| {
+        studio.video_controls(ui)
+    });
+    assert_eq!(studio.video_options.colour_speed, 0.85);
+}
+
+#[test]
+fn timeline_fade_matches_opening_pixels_and_survives_project_save() {
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_context(&ctx);
+    studio.iterations = 64;
+    studio.timeline.open = true;
+    studio.timeline.preview = true;
+    studio.video_options.fps = 24;
+    studio.video_options.repeat_count = 3;
+    studio.video_options.fit_duration(10.0);
+    studio.video_options.zoom_change = 1.5;
+    studio.video_options.blend_frames = 10;
+    studio.timeline.set_repeats(&studio.video_options);
+    studio.schedule(96, 64);
+    wait_for_image(&mut studio, &ctx);
+    let start = studio.displayed.clone().unwrap();
+    studio.timeline.position = Position::END;
+    studio.schedule(96, 64);
+    wait_for_image(&mut studio, &ctx);
+    assert!(start.rgba == studio.displayed.as_ref().unwrap().rgba);
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("loop.mandelbrot");
+    studio.project_snapshot().write(&project).unwrap();
+    let saved = Project::read(&project).unwrap();
+    assert_eq!(saved.video.blend_frames, 10);
+    assert_eq!(saved.video.output_frames(), 240);
+}
+
+#[test]
+fn idle_duration_slider_keeps_fractional_frame_grid() {
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_context(&ctx);
+    studio.video_options.repeat_count = 3;
+    studio.video_options.fps = 29;
+    studio.video_options.fit_duration(10.0);
+    let saved = studio.video_options.seconds;
+    for _ in 0..3 {
+        let _ = headless(&ctx, egui::RawInput::default(), |ui| {
+            studio.video_controls(ui)
+        });
+    }
+    assert_eq!(studio.video_options.seconds, saved);
+    assert_eq!(studio.video_options.output_frames(), 291);
 }

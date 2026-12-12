@@ -57,6 +57,9 @@ pub struct Project {
     pub custom_formula: bool,
     pub tracks: Tracks,
     pub playhead: Position,
+    // Reverse passes and later cycles can display the same source keyframe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_frame: Option<u32>,
     #[serde(default)]
     pub timeline_open: bool,
     #[serde(default)]
@@ -79,6 +82,7 @@ impl Project {
             custom_formula: false,
             tracks: Tracks::default(),
             playhead: Position::START,
+            repeat_frame: None,
             timeline_open: false,
             timeline_preview: false,
             backend: Backend::Cpu,

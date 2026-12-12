@@ -2,7 +2,10 @@ use super::{ColourSettings, Rendered, fractal};
 use eframe::egui;
 use std::sync::{Arc, mpsc};
 
+type BlendSource = Option<(Arc<Rendered>, f32, ColourSettings)>;
 struct Job {
+    vision: super::library::Vision,
+    fade: BlendSource,
     image: Arc<Rendered>,
     colours: ColourSettings,
     time: Option<f64>,
@@ -44,11 +47,12 @@ impl ColourWorker {
             .spawn(move || {
                 while let Ok(job) = jobs.recv() {
                     let image = job.image;
-                    let rgba = fractal::colourise(&image, &job.colours);
-                    let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                        [image.width, image.height],
-                        &rgba,
-                    );
+                    let mut rgba = fractal::colourise(&image, &job.colours);
+                    if let Some((first, weight, colours)) = job.fade {
+                        let pixels = fractal::colourise(&first, &colours);
+                        crate::video::blend(&mut rgba, &pixels, weight);
+                    }
+                    let pixels = job.vision.display([image.width, image.height], &rgba);
                     let frame = Frame {
                         time: job.time,
                         generation: image.generation,
@@ -71,10 +75,19 @@ impl ColourWorker {
     }
 
     // One in-flight job. Studio keeps only the latest pending palette and geometry.
-    pub fn submit(&mut self, image: Arc<Rendered>, colours: ColourSettings, time: Option<f64>) {
+    pub fn submit(
+        &mut self,
+        image: Arc<Rendered>,
+        colours: ColourSettings,
+        vision: super::library::Vision,
+        time: Option<f64>,
+        fade: BlendSource,
+    ) {
         self.busy = self
             .send
             .send(Job {
+                vision,
+                fade,
                 image,
                 colours,
                 time,

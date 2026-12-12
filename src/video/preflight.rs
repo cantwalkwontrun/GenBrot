@@ -33,7 +33,7 @@ impl Preflight {
         }
         let available = free_space(folder);
         let timing = request.timing();
-        let frames = timing.frames();
+        let frames = opts.output_frames();
         let mut processors = Vec::new();
         let mut previous = None;
         for index in [0, timing.last_frame() / 2, timing.last_frame()] {
@@ -47,12 +47,12 @@ impl Preflight {
                 Backend::Gpu => crate::gpu::probe(&frame, &control.generation),
                 Backend::Cpu => "CPU".to_string(),
             };
-            processors.push(format!("Frame {}  ·  {backend}", index + 1));
+            processors.push(format!("Source frame {}  ·  {backend}", index + 1));
         }
         let mut checkpoint_bytes = 0;
         let cache = if opts.checkpoints {
             checkpoint_bytes =
-                u64::from(opts.width) * u64::from(opts.height) * 4 * u64::from(frames);
+                u64::from(opts.width) * u64::from(opts.height) * 4 * u64::from(timing.frames());
             match checkpoint::Checkpoints::inspect(request) {
                 Ok(true) => "Compatible • verify each saved frame before reuse".into(),
                 Ok(false) => "New checkpoint folder".into(),
@@ -70,7 +70,7 @@ impl Preflight {
         if control.is_cancelled() {
             return Err("Check cancelled.".into());
         }
-        check_encoder(opts, control)?;
+        check_encoder(opts, folder, control)?;
         Ok(Self {
             destination,
             frames,
@@ -86,7 +86,17 @@ impl Preflight {
 
 // Exercise the actual encoder and hardware at the requested frame size. Listing
 // encoders alone cannot detect a missing NVENC driver or unsupported dimensions.
-fn check_encoder(options: &VideoOptions, control: &VideoControl) -> Result<(), String> {
+fn check_encoder(
+    options: &VideoOptions,
+    folder: &Path,
+    control: &VideoControl,
+) -> Result<(), String> {
+    let probe = tempfile::Builder::new()
+        .prefix(".genbrot-encoder-check-")
+        .suffix(".mp4")
+        .tempfile_in(folder)
+        .map_err(|e| format!("Cannot write to the output drive. {e}"))?
+        .into_temp_path();
     let mut log = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut command = Command::new(options.ffmpeg.trim());
     command
@@ -106,7 +116,8 @@ fn check_encoder(options: &VideoOptions, control: &VideoControl) -> Result<(), S
         .args(["-frames:v", "1", "-an"]);
     configure_encoder(&mut command, options);
     let mut child = command
-        .args(["-pix_fmt", "yuv420p", "-f", "null", "-"])
+        .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y"])
+        .arg(&probe)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log.try_clone().map_err(|e| e.to_string())?)
@@ -115,7 +126,7 @@ fn check_encoder(options: &VideoOptions, control: &VideoControl) -> Result<(), S
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => return check_mp4_header(&probe),
             Ok(Some(_)) => {
                 use std::io::Seek;
                 let _ = log.rewind();
@@ -133,6 +144,7 @@ fn check_encoder(options: &VideoOptions, control: &VideoControl) -> Result<(), S
             other => {
                 let _ = child.kill();
                 let _ = child.wait();
+                super::discard_temporary(probe)?;
                 return Err(if control.is_cancelled() {
                     "Check cancelled.".into()
                 } else if let Err(e) = other {

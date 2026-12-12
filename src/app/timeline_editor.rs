@@ -2,7 +2,7 @@
 use super::ACCENT;
 use super::{TEXT_DIM, formula_editor::parameter_slider};
 use crate::formula::Parameter;
-use crate::timeline::{Interpolation, KeyRef, Position, Timing, Tracks};
+use crate::timeline::{Interpolation, KeyRef, Position, Repeats, Timing, Tracks};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, pos2, vec2};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -19,6 +19,8 @@ pub(super) struct TimelineEditor {
     pub history_buttons: (bool, bool),
     pub restore: Option<bool>,
     playback: Option<(Instant, u32)>,
+    repeats: Repeats,
+    output_index: Option<u32>,
     scrubbing: bool,
     message: Option<&'static str>,
 }
@@ -31,6 +33,36 @@ impl TimelineEditor {
     pub fn pause(&mut self) {
         self.playback = None;
         self.scrubbing = false;
+    }
+
+    pub fn set_repeats(&mut self, options: &crate::video::VideoOptions) {
+        if self.repeats != options.repeats() {
+            self.pause();
+            self.output_index = None;
+            self.repeats = options.repeats();
+        }
+    }
+
+    pub fn restore_repeat_frame(&mut self, timing: Timing, frame: Option<u32>) {
+        self.output_index = frame.filter(|&index| {
+            index < self.repeats.frames(timing)
+                && self.repeats.source(timing, index) == timing.frame(self.position)
+        });
+    }
+
+    pub fn output_frame(&self, timing: Timing) -> u32 {
+        let source = timing.frame(self.position);
+        self.output_index
+            .filter(|&index| {
+                index < self.repeats.frames(timing) && self.repeats.source(timing, index) == source
+            })
+            .unwrap_or(source)
+    }
+
+    fn display_output(&mut self, timing: Timing, index: u32) {
+        self.position = timing.position(self.repeats.source(timing, index));
+        self.output_index = Some(index);
+        self.preview = true;
     }
 
     pub fn clear_selection(&mut self) {
@@ -55,12 +87,14 @@ impl TimelineEditor {
 
     pub fn retime(&mut self, timing: Timing) {
         self.pause();
+        self.output_index = None;
         self.clear_selection();
         self.position = self.preview_position(timing);
     }
 
     fn seek(&mut self, position: Position) {
         self.playback = None;
+        self.output_index = None;
         self.position = position;
         self.preview = true;
     }
@@ -72,24 +106,23 @@ impl TimelineEditor {
         };
         self.clear_selection();
         let elapsed_frames = (start.elapsed().as_secs_f64() * f64::from(timing.fps)) as u32;
-        let frame = first_frame
-            .saturating_add(elapsed_frames)
-            .min(timing.last_frame());
-        let position = timing.position(frame);
-        let changed = position != self.position;
-        self.position = position;
-        if frame < timing.last_frame() {
-            ctx.request_repaint_after(Duration::from_millis(33));
+        let last = self.repeats.frames(timing) - 1;
+        let frame = first_frame.saturating_add(elapsed_frames).min(last);
+        let old = self.position;
+        self.display_output(timing, frame);
+        if frame < last {
+            ctx.request_repaint_after(Duration::from_secs_f64(1.0 / f64::from(timing.fps.max(30))));
         } else {
             self.pause();
         }
-        changed
+        old != self.position
     }
 
     /// Reports changes that affect the image at the playhead.
     pub fn show(&mut self, ui: &mut egui::Ui, timing: Timing, parameters: &[Parameter]) -> bool {
         let before = (self.preview, self.position, self.is_moving());
         let tracks_before = self.tracks.clone();
+        let output_frames = self.repeats.frames(timing);
         self.scrubbing = false;
         let mut edited = false;
         ui.horizontal_wrapped(|ui| {
@@ -97,7 +130,7 @@ impl TimelineEditor {
             let playing = self.playback.is_some();
             if ui
                 .add_enabled(
-                    timing.frames() > 1,
+                    output_frames > 1,
                     egui::Button::new(if playing { "Pause" } else { "Play" }),
                 )
                 .clicked()
@@ -105,13 +138,9 @@ impl TimelineEditor {
                 if playing {
                     self.pause();
                 } else {
-                    let frame = timing.frame(self.position);
-                    let first = if frame == timing.last_frame() {
-                        0
-                    } else {
-                        frame
-                    };
-                    self.seek(timing.position(first));
+                    let frame = self.output_frame(timing);
+                    let first = if frame == output_frames - 1 { 0 } else { frame };
+                    self.display_output(timing, first);
                     self.playback = Some((Instant::now(), first));
                     ui.ctx().request_repaint();
                 }
@@ -169,15 +198,21 @@ impl TimelineEditor {
                     Err(error) => self.message = Some(error),
                 }
             }
+            let output = self.output_frame(timing);
             ui.label(
                 RichText::new(format!(
                     "{:.2} s  ·  Frame {} / {}",
-                    timing.seconds_at(self.preview_position(timing)),
-                    timing.frame(self.position) + 1,
-                    timing.frames()
+                    f64::from(output) / f64::from(timing.fps),
+                    output + 1,
+                    output_frames
                 ))
                 .color(TEXT_DIM),
-            );
+            )
+            .on_hover_text(format!(
+                "Source frame {} of {}. Edit these keys once for every play.",
+                timing.frame(self.position) + 1,
+                timing.frames()
+            ));
         });
         if !self.open {
             return before.0;
@@ -185,16 +220,17 @@ impl TimelineEditor {
         ui.horizontal(|ui| {
             ui.label("Scrub");
             ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(32.0);
-            let mut frame = timing.frame(self.position) + 1;
+            let mut frame = self.output_frame(timing) + 1;
             let scrub = ui.add_enabled(
-                timing.frames() > 1,
-                egui::Slider::new(&mut frame, 1..=timing.frames())
+                output_frames > 1,
+                egui::Slider::new(&mut frame, 1..=output_frames)
                     .smart_aim(false)
                     .trailing_fill(true),
             );
             if scrub.changed() {
                 self.clear_selection();
-                self.seek(timing.position(frame - 1));
+                self.pause();
+                self.display_output(timing, frame - 1);
             }
             self.scrubbing = scrub.dragged();
         });
@@ -675,12 +711,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pausing_on_the_return_pass_keeps_the_output_frame_and_source_key() {
+        let mut editor = TimelineEditor::default();
+        let options = crate::video::VideoOptions {
+            fps: 4,
+            seconds: 1.0,
+            repeat_count: 2,
+            ping_pong: true,
+            ..Default::default()
+        };
+        let timing = options.timing();
+        editor.set_repeats(&options);
+        editor.display_output(timing, 10);
+        editor.pause();
+        assert_eq!(editor.output_frame(timing), 10);
+        assert_eq!(editor.preview_position(timing), timing.position(2));
+        editor.playback = Some((Instant::now() - Duration::from_secs(3), 10));
+        assert!(editor.advance(&egui::Context::default(), timing));
+        assert_eq!(editor.output_frame(timing), 11);
+        assert_eq!(editor.preview_position(timing), timing.position(1));
+        assert!(!editor.is_moving());
+        editor.seek(timing.position(2));
+        assert_eq!(editor.output_frame(timing), 2);
+    }
+
+    #[test]
     fn keyboard_moves_between_diamonds_and_row_change_disarms_delete() {
         let context = egui::Context::default();
         super::super::configure_style(&context);
         let timing = Timing {
             fps: 30,
-            seconds: 1,
+            seconds: 1.0,
         };
         let parameters = crate::formula::JULIA.settings().parameters;
         let mut editor = TimelineEditor {
@@ -692,7 +753,8 @@ mod tests {
             editor.tracks.set_key(name, Position::END, 1.0).unwrap();
         }
         let draw = |editor: &mut TimelineEditor, events| {
-            context.run_ui(
+            crate::app::headless(
+                &context,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(950., 350.))),
                     events,
@@ -756,7 +818,7 @@ mod tests {
         super::super::configure_style(&context);
         let timing = Timing {
             fps: 11,
-            seconds: 1,
+            seconds: 1.0,
         };
         let mut editor = TimelineEditor {
             open: true,
@@ -786,7 +848,7 @@ mod tests {
             };
             project.tracks = editor.tracks.clone();
             let previous = project.clone();
-            let result = context.run_ui(input, |ui| {
+            let result = crate::app::headless(&context, input, |ui| {
                 editor.show(ui, timing, &parameters);
             });
             project.tracks = editor.tracks.clone();

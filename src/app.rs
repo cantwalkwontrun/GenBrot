@@ -1,12 +1,17 @@
 mod appearance;
 mod colour_worker;
-use appearance::{Appearance, Theme};
+mod dialogue;
+use appearance::Appearance;
+use dialogue::{Departure, Prompt, brand_icon};
 mod editing;
 mod formula_editor;
 mod formula_generator;
 mod gallery;
+mod library;
+mod navigation;
 mod output;
 mod project_files;
+mod queue;
 #[cfg(test)]
 mod regression;
 mod timeline_editor;
@@ -31,6 +36,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use timeline_editor::TimelineEditor;
+
+pub fn brand_icon_data() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/genbrot.png"))
+        .expect("embedded app icon")
+}
 
 enum VideoEvent {
     Progress(video::ExportProgress),
@@ -126,18 +136,51 @@ pub fn deep_preset_two() -> View {
     upstream_preset(1)
 }
 
+struct RenderJob {
+    backend: Backend,
+    request: RenderRequest,
+    fade: Option<(View, Option<Formula>, f32)>,
+}
+
+type Fade = Option<(Arc<Rendered>, f32)>;
+
+impl RenderJob {
+    fn render(
+        &self,
+        request: &RenderRequest,
+        generation: &AtomicU64,
+        preview: bool,
+    ) -> Option<(Rendered, Fade)> {
+        let image = fractal::render_on(self.backend, request, generation, preview)?;
+        let fade = if let Some((view, formula, weight)) = &self.fade {
+            let first = RenderRequest {
+                view: view.clone(),
+                formula: formula.clone(),
+                ..request.clone()
+            };
+            let first = fractal::render_on(self.backend, &first, generation, preview)?;
+            Some((Arc::new(first), *weight))
+        } else {
+            None
+        };
+        Some((image, fade))
+    }
+}
+
 pub struct Studio {
     appearance: Appearance,
     appearance_saved: Appearance,
     appearance_retry: Option<Instant>,
     zoom_drag_range: Option<f64>,
+    navigation: navigation::Navigation,
     ornament: Option<TextureHandle>,
     sidebar_tab: usize,
     video_open: bool,
+    fit_target: f64,
     view: View,
     project_files: ProjectFiles,
-    #[cfg(test)]
-    change_response: Option<rfd::MessageDialogResult>,
+    prompt: Option<Prompt>,
+    closing: bool,
     formula: FormulaEditor,
     gallery: Gallery,
     pan_horizontal: f64,
@@ -156,6 +199,7 @@ pub struct Studio {
     coordinate_error: Option<String>,
     coordinate_dirty: bool,
     coordinate_drag_sensitivity: f64,
+    library: library::Browser,
     selected_colour_stop: usize,
     preset_name: String,
     user_presets: Vec<UserPreset>,
@@ -178,6 +222,7 @@ pub struct Studio {
     fast_preview: bool,
     video_status: String,
     video_progress: f32,
+    queue: queue::Queue,
     active_video: Option<ActiveVideo>,
     checked: Option<Box<output::CheckedJob>>,
     inspect: output::Inspector,
@@ -186,13 +231,15 @@ pub struct Studio {
     rendered: Option<Arc<Rendered>>,
     colour_worker: colour_worker::ColourWorker,
     render_size: (usize, usize),
+    detail_size: (usize, usize),
     needs_render: bool,
     needs_colour: bool,
     rendering: bool,
     was_minimized: bool,
     generation: Arc<AtomicU64>,
-    sender: mpsc::Sender<(Backend, RenderRequest)>,
-    receiver: mpsc::Receiver<Rendered>,
+    fade: Fade,
+    sender: mpsc::Sender<RenderJob>,
+    receiver: mpsc::Receiver<(Rendered, Fade)>,
 }
 
 impl Studio {
@@ -216,8 +263,8 @@ impl Studio {
             ),
         };
         let preset_load_failed = preset_error.is_some();
-        let (sender, jobs) = mpsc::channel::<(Backend, RenderRequest)>();
-        let (results, receiver) = mpsc::channel::<Rendered>();
+        let (sender, jobs) = mpsc::channel::<RenderJob>();
+        let (results, receiver) = mpsc::channel::<(Rendered, Fade)>();
         let generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&generation);
         let context = ctx.clone();
@@ -229,7 +276,7 @@ impl Studio {
                     while let Ok(next) = jobs.try_recv() {
                         pending = next;
                     }
-                    let (backend, job) = pending;
+                    let job = &pending.request;
                     if worker_generation.load(Ordering::Relaxed) != job.generation {
                         continue;
                     }
@@ -257,18 +304,14 @@ impl Studio {
                         preview.height = ((job.height as f64 * factor).round() as usize).max(1);
                         preview.samples = 1;
                         preview.max_iterations = preview.max_iterations.min(preview_limit);
-                        if let Some(image) =
-                            fractal::render_on(backend, &preview, &worker_generation, true)
-                        {
+                        if let Some(image) = pending.render(&preview, &worker_generation, true) {
                             if results.send(image).is_err() {
                                 break;
                             }
                             context.request_repaint();
                         }
                     }
-                    if let Some(image) =
-                        fractal::render_on(backend, &job, &worker_generation, false)
-                    {
+                    if let Some(image) = pending.render(job, &worker_generation, false) {
                         if results.send(image).is_err() {
                             break;
                         }
@@ -282,13 +325,15 @@ impl Studio {
             appearance_saved: appearance,
             appearance_retry: None,
             zoom_drag_range: None,
+            navigation: navigation::Navigation::default(),
             ornament: None,
             sidebar_tab: 0,
             video_open: false,
+            fit_target: 10.0,
             view: View::default(),
             project_files: ProjectFiles::default(),
-            #[cfg(test)]
-            change_response: None,
+            prompt: None,
+            closing: false,
             formula: FormulaEditor::default(),
             gallery: Gallery::default(),
             pan_horizontal: 0.0,
@@ -307,6 +352,15 @@ impl Studio {
             coordinate_error: None,
             coordinate_dirty: false,
             coordinate_drag_sensitivity: 0.002,
+            library: if cfg!(test) {
+                library::Browser::default()
+            } else {
+                library::Browser::load(
+                    preset_store
+                        .as_ref()
+                        .map(|p| p.with_file_name("palettes.json")),
+                )
+            },
             selected_colour_stop: 0,
             preset_name: String::new(),
             user_presets,
@@ -329,14 +383,17 @@ impl Studio {
             fast_preview: false,
             video_status: String::new(),
             video_progress: 0.0,
+            queue: queue::Queue::default(),
             active_video: None,
             checked: None,
             inspect: output::Inspector::default(),
             status: "Preparing first view".into(),
             texture: None,
             rendered: None,
+            fade: None,
             colour_worker: colour_worker::ColourWorker::new(ctx),
             render_size: (0, 0),
+            detail_size: (0, 0),
             needs_render: true,
             needs_colour: false,
             rendering: false,
@@ -374,14 +431,19 @@ impl Studio {
         }
     }
 
+    fn parse_coordinate_inputs(&self) -> Result<(Fixed, Fixed), &'static str> {
+        let re = Fixed::parse(&self.coordinate_re)?;
+        let im = Fixed::parse(&self.coordinate_im)?;
+        if re.to_f64().abs() < 1_000_000.0 && im.to_f64().abs() < 1_000_000.0 {
+            Ok((re, im))
+        } else {
+            Err("Coordinates must be within ±1,000,000.")
+        }
+    }
+
     fn apply_coordinate_inputs(&mut self) -> bool {
-        match (
-            Fixed::parse(&self.coordinate_re),
-            Fixed::parse(&self.coordinate_im),
-        ) {
-            (Ok(re), Ok(im))
-                if re.to_f64().abs() < 1_000_000.0 && im.to_f64().abs() < 1_000_000.0 =>
-            {
+        match self.parse_coordinate_inputs() {
+            Ok((re, im)) => {
                 self.view.re = re;
                 self.view.im = im;
                 self.reset_pan_sliders();
@@ -389,12 +451,8 @@ impl Studio {
                 self.sync_coordinates();
                 true
             }
-            (Err(error), _) | (_, Err(error)) => {
+            Err(error) => {
                 self.coordinate_error = Some(error.into());
-                false
-            }
-            _ => {
-                self.coordinate_error = Some("Coordinates must be within ±1,000,000.".into());
                 false
             }
         }
@@ -617,8 +675,9 @@ impl Studio {
             return;
         };
         self.render_size = (width, height);
-        self.fast_preview = self.timeline.is_moving();
+        self.fast_preview = self.timeline.is_moving() || self.navigation.moving();
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut fade = None;
         let (view, formula, max_iterations, samples) = if self.timeline.preview {
             let video = self.video_request(formula);
             let position = self.timeline.preview_position(video.timing());
@@ -632,6 +691,11 @@ impl Studio {
                 self.needs_render = false;
                 return;
             }
+            let weight = video.options.blend_weight(video.timing().frame(position));
+            if weight > 0. {
+                let (view, formula) = video.geometry_at(crate::timeline::Position::START);
+                fade = Some((view, formula, weight));
+            }
             let (view, formula) = video.geometry_at(position);
             let iterations = video.options.iterations;
             let detail = if !self.fast_preview {
@@ -644,7 +708,19 @@ impl Studio {
             (view, formula, detail.0, detail.1)
         } else {
             self.requested_timeline_time = None;
-            (self.view.clone(), formula, self.iterations, self.samples)
+            let (iterations, samples) = if self.fast_preview {
+                let limit = if formula.is_some() {
+                    128
+                } else if self.view.zoom >= 9.0 {
+                    150_000
+                } else {
+                    600
+                };
+                (self.iterations.min(limit), 1)
+            } else {
+                (self.iterations, self.samples)
+            };
+            (self.view.clone(), formula, iterations, samples)
         };
         let job = RenderRequest {
             generation,
@@ -655,14 +731,34 @@ impl Studio {
             max_iterations,
             samples,
         };
-        if let Err(message) = job.check_precision() {
+        let check = job.check_precision().and_then(|()| {
+            if let Some((view, formula, _)) = &fade {
+                RenderRequest {
+                    view: view.clone(),
+                    formula: formula.clone(),
+                    ..job.clone()
+                }
+                .check_precision()?;
+            }
+            Ok(())
+        });
+        if let Err(message) = check {
             self.timeline.pause();
             self.status = message;
             self.rendering = false;
             self.needs_render = false;
             return;
         }
-        if self.sender.send((self.backend, job)).is_ok() {
+        self.navigation.requested = (!self.timeline.preview).then(|| job.view.clone());
+        if self
+            .sender
+            .send(RenderJob {
+                backend: self.backend,
+                request: job,
+                fade,
+            })
+            .is_ok()
+        {
             self.rendering = true;
             self.status = "Rendering preview…".into();
         } else {
@@ -673,7 +769,7 @@ impl Studio {
     }
 
     fn receive(&mut self) {
-        while let Ok(image) = self.receiver.try_recv() {
+        while let Ok((image, fade)) = self.receiver.try_recv() {
             if image.generation != self.generation.load(Ordering::Relaxed) {
                 continue;
             }
@@ -689,7 +785,11 @@ impl Studio {
                     image.renderer
                 )
             };
+            self.fade = fade;
             self.rendered = Some(Arc::new(image));
+            self.navigation
+                .rendered
+                .clone_from(&self.navigation.requested);
             self.rendered_timeline_time = self.requested_timeline_time;
             self.needs_colour = true;
         }
@@ -711,9 +811,13 @@ impl Studio {
             && self.rendered.as_ref().is_some_and(|latest| {
                 (latest.generation == frame.generation && latest.preview == frame.preview)
                     || self.timeline.is_moving()
+                    || (self.navigation.moving() && frame.time.is_none())
             })
         {
             self.displayed = Some(Arc::new(frame));
+            self.navigation
+                .displayed
+                .clone_from(&self.navigation.colouring);
             match &mut self.texture {
                 Some(texture) => texture.set(colour_image, TextureOptions::LINEAR),
                 None => {
@@ -729,10 +833,17 @@ impl Studio {
             && !self.colour_worker.busy
             && let Some(image) = &self.rendered
         {
+            self.navigation
+                .colouring
+                .clone_from(&self.navigation.rendered);
             self.colour_worker.submit(
                 Arc::clone(image),
                 self.image_colours(),
+                self.library.vision,
                 self.rendered_timeline_time,
+                self.fade
+                    .clone()
+                    .map(|(image, weight)| (image, weight, self.colours.clone())),
             );
             self.needs_colour = false;
         }
@@ -763,12 +874,12 @@ impl Studio {
         };
         let folder = std::path::PathBuf::from(home)
             .join("Pictures")
-            .join("Mandelbrot Studio");
+            .join("GenBrot");
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        self.start_png(frame, folder.join(format!("mandelbrot-{stamp}.png")));
+        self.start_png(frame, folder.join(format!("genbrot-{stamp}.png")));
     }
 
     fn start_png(&mut self, frame: Arc<colour_worker::Frame>, path: std::path::PathBuf) {
@@ -860,12 +971,15 @@ impl Studio {
     }
 
     fn load_user_preset(&mut self, index: usize) {
+        if self.confirm_change(Departure::Preset(index)) {
+            self.apply_user_preset(index);
+        }
+    }
+
+    fn apply_user_preset(&mut self, index: usize) {
         if let Some(preset) = self.user_presets.get(index).cloned() {
             match preset.view() {
                 Ok(view) => {
-                    if !self.confirm_change() {
-                        return;
-                    }
                     self.timeline.pause();
                     self.view = view;
                     self.formula.load(preset.formula);
@@ -873,6 +987,7 @@ impl Studio {
                     if let Some(timeline) = preset.timeline {
                         self.video_options.fps = timeline.fps;
                         self.video_options.seconds = timeline.seconds;
+                        self.video_options.blend_frames = 0;
                         self.timeline.tracks = timeline.tracks;
                         self.timeline.open = true;
                     }
@@ -944,6 +1059,10 @@ impl Studio {
         project.custom_formula = self.formula.enabled;
         project.tracks = self.timeline.tracks.clone();
         project.playhead = self.timeline.position;
+        let timing = self.video_timing();
+        let index = self.timeline.output_frame(timing);
+        project.repeat_frame =
+            (index >= timing.frames() && index < project.video.output_frames()).then_some(index);
         project.timeline_open = self.timeline.open;
         project.timeline_preview = self.timeline.preview;
         project.backend = self.backend;
@@ -981,6 +1100,9 @@ impl Studio {
         self.timeline.position = project.playhead;
         let executable = self.video_options.ffmpeg.clone();
         self.video_options = project.video;
+        self.timeline.set_repeats(&self.video_options);
+        self.timeline
+            .restore_repeat_frame(self.video_timing(), project.repeat_frame);
         self.video_options.ffmpeg = executable;
         self.video_follow_live = project.video_follow_live;
         self.video_start = start;
@@ -999,42 +1121,14 @@ impl Studio {
         Ok(())
     }
 
-    fn confirm_change(&mut self) -> bool {
-        if !self.coordinate_dirty && !self.project_files.is_dirty(&self.project_snapshot()) {
-            return true;
-        }
-        #[cfg(not(test))]
-        use rfd::MessageButtons;
-        use rfd::MessageDialogResult;
-        #[cfg(test)]
-        let choice = self
-            .change_response
-            .take()
-            .expect("unexpected unsaved changes prompt");
-        #[cfg(not(test))]
-        let choice = rfd::MessageDialog::new()
-            .set_title("Mandelbrot Studio")
-            .set_description("Save your changes before leaving this project?")
-            .set_buttons(MessageButtons::YesNoCancelCustom(
-                "Save".into(),
-                "Discard".into(),
-                "Cancel".into(),
-            ))
-            .show();
-        match choice {
-            MessageDialogResult::Yes => self.save_project(false),
-            MessageDialogResult::No => true,
-            MessageDialogResult::Custom(label) if label == "Save" => self.save_project(false),
-            MessageDialogResult::Custom(label) => label == "Discard",
-            _ => false,
+    fn open_project(&mut self, path: std::path::PathBuf, recovery: bool) {
+        if self.confirm_change(Departure::Open(path.clone(), recovery)) {
+            self.read_project(path, recovery);
         }
     }
 
-    fn open_project(&mut self, path: std::path::PathBuf, recovery: bool) {
+    fn read_project(&mut self, path: std::path::PathBuf, recovery: bool) {
         // Saving can replace the exact file we are about to open.
-        if !self.confirm_change() {
-            return;
-        }
         let recovery = recovery || crate::project::is_checkpoint(&path);
         let (project, version) = match Project::read_version(&path) {
             Ok(project) => project,
@@ -1047,6 +1141,9 @@ impl Studio {
             self.project_files.status = error;
             return;
         }
+        self.gallery.stop();
+        self.gallery = Gallery::default();
+        self.mapping = None;
         self.history = editing::History::default();
         self.history.skip = true;
         self.project_files.begin(
@@ -1062,13 +1159,21 @@ impl Studio {
     }
 
     fn save_project(&mut self, save_as: bool) -> bool {
-        if self.coordinate_dirty && !self.apply_coordinate_inputs() {
-            self.project_files.status = "Fix the coordinate entry before saving.".into();
-            return false;
+        // Validate first. Only move the camera once the write has succeeded.
+        let mut snapshot = self.project_snapshot();
+        if self.coordinate_dirty {
+            if let Ok((re, im)) = self.parse_coordinate_inputs() {
+                snapshot.scene.real = re.storage_decimal();
+                snapshot.scene.imaginary = im.storage_decimal();
+                snapshot.coordinate_draft = None;
+            } else {
+                self.project_files.status = "Fix the coordinate entry before saving.".into();
+                return false;
+            }
         }
         let destination = if save_as || self.project_files.path.is_none() {
             rfd::FileDialog::new()
-                .add_filter("Mandelbrot Studio project", &["mandelbrot"])
+                .add_filter("GenBrot project", &["mandelbrot"])
                 .set_file_name("fractal.mandelbrot")
                 .save_file()
         } else {
@@ -1080,9 +1185,11 @@ impl Studio {
         if path.extension().is_none() {
             path.set_extension("mandelbrot");
         }
-        let snapshot = self.project_snapshot();
         match self.project_files.save(path.clone(), &snapshot) {
             Ok(()) => {
+                if self.coordinate_dirty {
+                    self.apply_coordinate_inputs();
+                }
                 self.project_files.status = format!("Saved {}", path.display());
                 true
             }
@@ -1096,9 +1203,10 @@ impl Studio {
     fn project_controls(&mut self, ui: &mut egui::Ui) {
         if ui.button("Open project…").clicked()
             && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Mandelbrot Studio project", &["mandelbrot"])
+                .add_filter("GenBrot project", &["mandelbrot"])
                 .pick_file()
         {
+            ui.close();
             self.open_project(path, false);
         }
         if ui.button("Save As…").clicked() {
@@ -1113,6 +1221,7 @@ impl Studio {
                 .add_filter("Autosaves", &["mandelbrot"])
                 .pick_file()
             {
+                ui.close();
                 self.open_project(path, true);
             }
         }
@@ -1120,6 +1229,7 @@ impl Studio {
             && path.is_file()
             && ui.button("Recover previous version’s autosave").clicked()
         {
+            ui.close();
             self.open_project(path, true);
         }
         egui::CollapsingHeader::new("My saved presets").show(ui, |ui| self.preset_controls(ui));
@@ -1171,15 +1281,30 @@ impl Studio {
             self.video_status = error;
             return;
         }
-        let snapshot = (job == VideoJob::Export && request.options.checkpoints).then(|| {
+        if job != VideoJob::Estimate
+            && std::path::absolute(request.options.output.trim())
+                .is_ok_and(|p| self.queue.reserved(&p))
+        {
+            self.video_status = "Output already reserved by the queue.".into();
+            return;
+        }
+        let snapshot = if job == VideoJob::Export {
+            self.checkpoint_snapshot(&request)
+        } else {
+            None
+        };
+        self.run_video(context, job, request, snapshot, job != VideoJob::Estimate);
+    }
+
+    fn checkpoint_snapshot(&self, request: &VideoRequest) -> Option<Project> {
+        request.options.checkpoints.then(|| {
             let mut snapshot = self.project_snapshot();
             snapshot.video = request.options.clone();
             snapshot.camera_start = Some(SavedView::from(&request.start));
             snapshot.camera_end = Some(SavedView::from(&request.end));
             snapshot.video_follow_live = false;
             snapshot
-        });
-        self.run_video(context, job, request, snapshot, job != VideoJob::Estimate);
+        })
     }
 
     fn resume_original(&mut self, ctx: &egui::Context) {
@@ -1232,6 +1357,7 @@ impl Studio {
         snapshot: Option<Project>,
         checking: bool,
     ) {
+        self.queue.destination = std::path::absolute(request.options.output.trim()).ok();
         let resumable = !checking && snapshot.is_some();
         let control = Arc::new(VideoControl::new());
         let worker_control = Arc::clone(&control);
@@ -1285,7 +1411,11 @@ impl Studio {
                     job,
                 });
             }
-            Err(error) => self.video_status = format!("Could not start video worker: {error}"),
+            Err(error) => {
+                self.queue.destination = None;
+                self.video_status = format!("Could not start video worker: {error}");
+                self.queue.finish(&self.video_status);
+            }
         }
     }
 
@@ -1358,6 +1488,10 @@ impl Studio {
         }
         if finished && let Some(active) = self.active_video.take() {
             let _ = active.worker.join();
+            self.queue.destination = None;
+            if self.checked.is_none() {
+                self.queue.finish(&self.video_status);
+            }
         }
     }
 
@@ -1381,6 +1515,7 @@ impl Studio {
     fn video_controls(&mut self, ui: &mut egui::Ui) {
         let previous_settings = self.preview_video_settings();
         let previous_colour_speed = self.video_options.colour_speed;
+        let previous_blend = self.video_options.active_blend();
         let mut camera_changed = false;
         ui.label(
             RichText::new("Animate a view or a captured camera path, then encode it as MP4.")
@@ -1441,19 +1576,36 @@ impl Studio {
             "Ease camera movement",
         );
         ui.label("Colour speed (cycles / second)");
-        ui.add(egui::Slider::new(&mut self.video_options.colour_speed, -0.5..=0.5).step_by(0.005))
-            .on_hover_text("Palette cycles per second; negative values reverse the direction.");
+        ui.add(
+            egui::Slider::new(&mut self.video_options.colour_speed, -1.0..=1.0)
+                .clamping(egui::SliderClamping::Edits)
+                .step_by(0.005),
+        )
+        .on_hover_text("Palette cycles per second; negative values reverse the direction.");
         if ui.button("Open animation timeline").clicked() {
             self.timeline.open = true;
         }
         ui.add_space(6.0);
-        ui.label("Duration (seconds)");
-        ui.add(egui::Slider::new(
-            &mut self.video_options.seconds,
-            1..=MAX_SECONDS,
-        ));
+        ui.label("Forward duration (seconds)");
+        let options = &mut self.video_options;
+        let step = 1.0 / f64::from(options.fps);
+        let duration_changed = ui
+            .add(
+                egui::Slider::new(&mut options.seconds, step..=f64::from(MAX_SECONDS))
+                    .clamping(egui::SliderClamping::Edits)
+                    .step_by(step)
+                    .max_decimals(4),
+            )
+            .changed();
         ui.label("Frames per second");
-        ui.add(egui::Slider::new(&mut self.video_options.fps, 1..=MAX_FPS));
+        let fps_changed = ui
+            .add(egui::Slider::new(&mut options.fps, 1..=MAX_FPS))
+            .changed();
+        if duration_changed || fps_changed {
+            options.set_forward_frames(options.timing().frames());
+        }
+        self.repeat_controls(ui);
+        self.timeline.set_repeats(&self.video_options);
         ui.label("Width (pixels)");
         ui.add(egui::Slider::new(&mut self.video_options.width, 64..=3840).step_by(2.0));
         ui.label("Height (pixels)");
@@ -1542,22 +1694,24 @@ impl Studio {
                 .as_millis();
             self.video_options.output = parent
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join(format!("mandelbrot-{stamp}.mp4"))
+                .join(format!("genbrot-{stamp}.mp4"))
                 .to_string_lossy()
                 .into_owned();
         }
         ui.label(
             RichText::new(format!(
                 "{} frames · existing files are protected",
-                self.video_options.fps * self.video_options.seconds
+                self.video_options.output_frames()
             ))
             .size(11.0)
             .color(TEXT_DIM),
         );
         self.processor_controls(ui);
+        self.precision_hint(ui, true);
         ui.checkbox(&mut self.video_options.checkpoints, "Save frame checkpoints")
             .on_hover_text("Keep rendered PNG frames beside the MP4 so you can pause and resume. Long clips can use substantial disk space.");
         self.inspection_buttons(ui);
+        self.queue_controls(ui);
         if self.active_video.is_none() && self.checked.is_none() {
             if ui.button("Resume original export…").on_hover_text("Choose resume.mandelbrot in the saved .mp4.frames folder. The current edit stays open.").clicked(){
                 self.resume_original(ui.ctx());
@@ -1608,18 +1762,77 @@ impl Studio {
                     "Cancel"
                 };
                 if ui.button(label).clicked() {
+                    self.queue.running = false;
                     active.control.cancel();
                     self.video_status = "Stopping…".into();
                 }
             }
         }
         if self.timeline.preview {
-            self.needs_render |=
-                camera_changed || previous_settings != self.preview_video_settings();
+            self.needs_render |= camera_changed
+                || previous_blend != self.video_options.active_blend()
+                || previous_settings != self.preview_video_settings();
             self.needs_colour |= previous_colour_speed != self.video_options.colour_speed;
         }
         if previous_settings.0 != self.video_timing() {
             self.timeline.retime(self.video_timing());
+        }
+    }
+
+    fn precision_hint(&self, ui: &mut egui::Ui, export: bool) {
+        if self.backend != Backend::Gpu {
+            return;
+        }
+        let Ok(formula) = self.formula.active() else {
+            return;
+        };
+        let mut rows = Vec::new();
+        let mut line =
+            |label: &str, view: &View, w, h, samples, iterations, formula: Option<&Formula>| {
+                let limit = crate::gpu::zoom_limit(view, w, h, samples);
+                let reason = if view.zoom > limit {
+                    Some("precision")
+                } else if iterations > crate::gpu::MAX_ITERATIONS {
+                    Some("over 8,192 iterations")
+                } else {
+                    formula.and_then(|f| f.gpu_program().err())
+                };
+                let status = reason.map_or_else(
+                    || format!("GPU to 10^{limit:.2}"),
+                    |msg| format!("CPU · {msg} (limit 10^{limit:.2})"),
+                );
+                rows.push(format!("{label} · {status}"));
+            };
+        if export {
+            let request = self.video_request(formula);
+            for (name, position) in [
+                ("Start", crate::timeline::Position::START),
+                ("End", crate::timeline::Position::END),
+            ] {
+                let frame = request.frame_request(position);
+                line(
+                    name,
+                    &frame.view,
+                    frame.width,
+                    frame.height,
+                    frame.samples,
+                    frame.max_iterations,
+                    frame.formula.as_ref(),
+                );
+            }
+        } else if self.detail_size.1 > 0 && !self.timeline.preview {
+            line(
+                "Canvas",
+                &self.view,
+                self.detail_size.0,
+                self.detail_size.1,
+                self.samples,
+                self.iterations,
+                formula.as_ref(),
+            );
+        }
+        for row in rows {
+            ui.small(row).on_hover_text("Estimated single-precision limit at this centre, resolution and sample count. Beyond it GenBrot uses the CPU. Device availability and animated formula values can change the actual processor.");
         }
     }
 
@@ -1674,6 +1887,7 @@ impl Studio {
                     .clicked()
                     && let Some(index) = self.selected_preset
                 {
+                    ui.close();
                     self.load_user_preset(index);
                 }
                 if ui
@@ -1684,7 +1898,8 @@ impl Studio {
                     .clicked()
                     && let Some(index) = self.selected_preset
                 {
-                    self.delete_user_preset(index);
+                    ui.close();
+                    self.confirm_change(Departure::DeletePreset(index));
                 }
             });
         }
@@ -1694,39 +1909,7 @@ impl Studio {
     }
 
     fn colour_controls(&mut self, ui: &mut egui::Ui) {
-        egui::ComboBox::from_id_salt("palette")
-            .selected_text(self.colours.palette.name())
-            .width(ui.available_width() - 8.0)
-            .show_ui(ui, |ui| {
-                for palette in Palette::ALL {
-                    if ui
-                        .selectable_value(&mut self.colours.palette, palette, palette.name())
-                        .changed()
-                    {
-                        self.needs_colour = true;
-                    }
-                }
-            });
-        let stops = if self.colours.palette == Palette::Custom {
-            self.colours.custom.as_slice()
-        } else {
-            self.colours.palette.preset_stops()
-        };
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width() - 2., 18.), Sense::hover());
-        for i in 0..128 {
-            let t = i as f32 / 128. * (stops.len() - 1) as f32;
-            let idx = t as usize;
-            let colour = |n: usize| Color32::from_rgb(stops[n][0], stops[n][1], stops[n][2]);
-            let mut stripe = rect;
-            stripe.min.x += rect.width() * i as f32 / 128.;
-            stripe.max.x = stripe.min.x + rect.width() / 128. + 0.5;
-            ui.painter().rect_filled(
-                stripe,
-                0.,
-                colour(idx).lerp_to_gamma(colour(idx + 1), t.fract()),
-            );
-        }
+        self.palette_browser(ui);
         if ui.button("Create palette from current").clicked() {
             if self.colours.palette != Palette::Custom {
                 self.colours.custom = self.colours.palette.preset_stops().to_vec();
@@ -1917,11 +2100,16 @@ impl Studio {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let compact = self.appearance.theme == Theme::TidalBloom;
+    fn sidebar(&mut self, ui: &mut egui::Ui, right_visible: bool) {
+        let compact = self.tabbed();
         if compact {
+            let tabs = ["Explore", "Formula", "Colour"];
+            let tabs = if right_visible { &tabs[..2] } else { &tabs[..] };
+            if self.sidebar_tab >= tabs.len() {
+                self.sidebar_tab = 0;
+            }
             ui.horizontal(|ui| {
-                for (i, label) in ["Explore", "Formula", "Colour"].iter().enumerate() {
+                for (i, label) in tabs.iter().enumerate() {
                     ui.selectable_value(&mut self.sidebar_tab, i, *label);
                 }
             });
@@ -1942,7 +2130,9 @@ impl Studio {
                 section(ui, "Precise coordinates");
                 self.coordinate_controls(ui);
                 ui.separator();
-                self.processor_controls(ui);
+                if !right_visible {
+                    self.processor_controls(ui);
+                }
             }
             section(ui, "Explore");
             self.explore(ui);
@@ -2001,6 +2191,19 @@ impl Studio {
             self.needs_render = true;
         }
         ui.add_space(8.0);
+        self.precision_hint(ui, false);
+        ui.collapsing("Zoom settings", |ui| {
+            ui.label("Wheel and pinch sensitivity");
+            ui.add(egui::Slider::new(&mut self.appearance.wheel_percent, 25..=300).suffix("%"));
+            ui.label("Zoom smoothing");
+            ui.add(egui::Slider::new(&mut self.appearance.smoothing_ms, 0..=100).suffix(" ms"))
+                .on_hover_text("Higher values ease into the new view more gradually. Set to zero for immediate zoom.");
+            if ui.button("Reset zoom settings").clicked() {
+                let defaults = Appearance::default();
+                self.appearance.wheel_percent = defaults.wheel_percent;
+                self.appearance.smoothing_ms = defaults.smoothing_ms;
+            }
+        });
         ui.label("Pan left / right");
         let previous_horizontal = self.pan_horizontal;
         let horizontal =
@@ -2045,7 +2248,7 @@ impl Studio {
                 }
             });
         egui::CollapsingHeader::new("My saved presets").show(ui, |ui| self.preset_controls(ui));
-        if self.appearance.theme == Theme::GoldenOrbit {
+        if !self.tabbed() {
             egui::CollapsingHeader::new("Precise coordinates")
                 .show(ui, |ui| self.coordinate_controls(ui));
         }
@@ -2132,53 +2335,49 @@ impl Studio {
         } else {
             canvas
         };
-        if let Some(texture) = &self.texture {
-            ui.painter().image(
-                texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        self.navigate_canvas(&response, rect);
+        self.paint_canvas(ui, rect);
+        if self.library.vision != library::Vision::Normal {
+            let tag = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(6., 6.),
+                egui::vec2(176., 24.),
+            );
+            ui.painter()
+                .rect_filled(tag, 4., Color32::from_black_alpha(205));
+            ui.painter().text(
+                tag.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Preview · {}", self.library.vision.label()),
+                egui::FontId::proportional(13.),
                 Color32::WHITE,
             );
-        }
-        if response.dragged() {
-            let delta = ui.ctx().input(|input| input.pointer.delta());
-            let span = self.view.span();
-            self.view.translate(
-                -(delta.x as f64) / rect.height() as f64 * span,
-                delta.y as f64 / rect.height() as f64 * span,
-            );
-            self.reset_pan_sliders();
-            self.needs_render = true;
-            self.sync_coordinates_if_clean();
-        }
-        if response.hovered() && !self.timeline.preview {
-            let scroll = ui.ctx().input(|input| input.smooth_scroll_delta.y);
-            if scroll.abs() > 0.01
-                && let Some(pointer) = ui.ctx().pointer_hover_pos()
-            {
-                let x = (pointer.x - rect.center().x) as f64 / rect.height() as f64;
-                let y = (rect.center().y - pointer.y) as f64 / rect.height() as f64;
-                let new_zoom = (self.view.zoom + scroll as f64 * 0.0025).min(self.zoom_limit());
-                self.view.zoom_at(new_zoom, x, y);
-                self.reset_pan_sliders();
-                self.needs_render = true;
-                self.sync_coordinates_if_clean();
-            }
         }
         let pixels_per_point = ui.ctx().pixels_per_point();
         let width = (rect.width() * pixels_per_point * self.quality).max(1.0);
         let height = (rect.height() * pixels_per_point * self.quality).max(1.0);
-        let moving = self.timeline.is_moving();
-        let (max_width, max_height) = if moving {
+        let moving = self.timeline.is_moving() || self.navigation.moving();
+        let (max_width, max_height) = if self.navigation.moving() {
+            let edge = if self.formula.enabled {
+                224.0
+            } else if self.view.zoom >= 9.0 {
+                96.0
+            } else {
+                420.0
+            };
+            (edge, edge)
+        } else if moving {
             (256.0, 256.0)
         } else {
             (1600.0, 1200.0)
         };
         let cap = (max_width / width).min(max_height / height).min(1.0);
         let size = (
-            (width * cap).round() as usize,
-            (height * cap).round() as usize,
+            (width * cap).round().max(1.0) as usize,
+            (height * cap).round().max(1.0) as usize,
         );
+        if !moving {
+            self.detail_size = size;
+        }
         let mode_changed = moving != self.fast_preview
             || self.timeline.preview != self.requested_timeline_time.is_some();
         if (self.needs_render || size != self.render_size || mode_changed)
@@ -2196,7 +2395,9 @@ impl Studio {
         }
         self.receive();
         self.receive_video();
+        self.advance_queue(&ctx);
         let timing = self.video_timing();
+        self.timeline.set_repeats(&self.video_options);
         self.needs_render |= self.timeline.advance(&ctx, timing);
         if !self.timeline.preview && self.animate && self.animation_speed > 0.0 {
             let elapsed = self.last_animation.elapsed().as_secs_f32().min(0.1);
@@ -2210,13 +2411,14 @@ impl Studio {
         }
         let prior = self.project_snapshot();
         self.history.skip = false;
-        self.history_shortcuts(&ctx);
+        if self.prompt.is_none() && self.checked.is_none() {
+            self.history_shortcuts(&ctx);
+        }
         self.backdrop(ui);
         self.toolbar(ui);
         self.receive_png(&ctx);
         self.messages(ui);
-        let full_timeline =
-            self.appearance.theme == Theme::GoldenOrbit || ui.available_width() < 1110.;
+        let full_timeline = !self.tabbed() || ui.available_width() < 1110.;
         if full_timeline {
             self.timeline_panel(ui);
         }
@@ -2274,15 +2476,23 @@ impl Studio {
                 None => {}
             }
         }
-        self.show_mapping(&ctx);
-        self.show_check(&ctx);
-        self.show_inspector(&ctx);
+        if self.prompt.is_some() {
+            self.show_prompt(&ctx);
+        } else {
+            self.show_mapping(&ctx);
+            self.show_check(&ctx);
+            self.show_inspector(&ctx);
+        }
         let project = self.project_snapshot();
-        self.history
-            .observe(prior, &project, ctx.input(|i| i.pointer.any_down()));
+        let navigating = self.navigation.moving();
+        self.history.observe(
+            prior,
+            &project,
+            navigating || ctx.input(|i| i.pointer.any_down()),
+        );
         if self.project_files.recovery.is_some() {
             self.project_files
-                .observe(project, self.timeline.is_moving(), &ctx);
+                .observe(project, self.timeline.is_moving() || navigating, &ctx);
         }
         if self.rendering {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -2291,6 +2501,7 @@ impl Studio {
 
     fn set_minimized(&mut self, minimized: bool) {
         if minimized && !self.was_minimized {
+            self.stop_navigation();
             self.timeline.pause();
             self.generation.fetch_add(1, Ordering::Relaxed);
             self.rendering = false;
@@ -2323,9 +2534,8 @@ impl eframe::App for Studio {
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         self.set_minimized(minimized);
         self.receive_video();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.confirm_change() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
+        self.handle_close(ctx);
+        self.advance_queue(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2340,8 +2550,20 @@ fn section(ui: &mut egui::Ui, name: &str) {
 }
 
 #[cfg(test)]
+fn headless(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    draw: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(input, draw);
+    // A headless pass has no renderer to consume the texture updates.
+    output.textures_delta.clear();
+    output
+}
+
+#[cfg(test)]
 fn configure_style(ctx: &egui::Context) {
-    Theme::default().apply(ctx);
+    appearance::Theme::default().apply(ctx);
 }
 
 #[cfg(test)]
@@ -2447,15 +2669,18 @@ mod tests {
     fn headless_ui_schedules_a_view_and_scroll_zooms_the_canvas() {
         let context = egui::Context::default();
         let mut studio = Studio::with_context(&context);
-        let initial = context.run_ui(input(vec![]), |ui| studio.draw(ui));
+        let initial = headless(&context, input(vec![]), |ui| studio.draw(ui));
         assert!(!initial.shapes.is_empty());
         assert!(studio.render_size.0 > 100 && studio.render_size.1 > 100);
         let generation = studio.generation.load(Ordering::Relaxed);
         let pointer = egui::pos2(700.0, 350.0);
-        let _ = context.run_ui(input(vec![egui::Event::PointerMoved(pointer)]), |ui| {
-            studio.draw(ui)
-        });
-        let _ = context.run_ui(
+        let _ = headless(
+            &context,
+            input(vec![egui::Event::PointerMoved(pointer)]),
+            |ui| studio.draw(ui),
+        );
+        let _ = headless(
+            &context,
             input(vec![egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, 120.0),
@@ -2511,12 +2736,13 @@ mod tests {
         studio.sync_coordinates();
         let original = studio.view.re.clone();
         let mut rect = egui::Rect::NOTHING;
-        let _ = context.run_ui(input(vec![]), |ui| {
+        let _ = headless(&context, input(vec![]), |ui| {
             rect = studio.coordinate_row(ui, true).rect;
         });
         let start = rect.center();
         let moved = start + egui::vec2(24.0, 0.0);
-        let _ = context.run_ui(
+        let _ = headless(
+            &context,
             input(vec![
                 egui::Event::PointerMoved(start),
                 egui::Event::PointerButton {
@@ -2530,10 +2756,15 @@ mod tests {
                 let _ = studio.coordinate_row(ui, true);
             },
         );
-        let _ = context.run_ui(input(vec![egui::Event::PointerMoved(moved)]), |ui| {
-            let _ = studio.coordinate_row(ui, true);
-        });
-        let _ = context.run_ui(
+        let _ = headless(
+            &context,
+            input(vec![egui::Event::PointerMoved(moved)]),
+            |ui| {
+                let _ = studio.coordinate_row(ui, true);
+            },
+        );
+        let _ = headless(
+            &context,
             input(vec![egui::Event::PointerButton {
                 pos: moved,
                 button: egui::PointerButton::Primary,
@@ -2584,8 +2815,8 @@ mod tests {
                 studio.schedule(96, 64);
             }
         };
-        let layout = context.run_ui(input(vec![]), |ui| draw(&mut studio, ui));
-        let before = studio
+        let layout = headless(&context, input(vec![]), |ui| draw(&mut studio, ui));
+        let (before, _) = studio
             .receiver
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
@@ -2613,7 +2844,8 @@ mod tests {
             .expect("Julia parameter b has a slider");
         let pointer = slider.left_center() + egui::vec2(slider.width() * 0.25, 0.0);
         for pressed in [true, false] {
-            let _ = context.run_ui(
+            let _ = headless(
+                &context,
                 input(vec![
                     egui::Event::PointerMoved(pointer),
                     egui::Event::PointerButton {
@@ -2627,7 +2859,7 @@ mod tests {
             );
         }
         assert!(studio.formula.parameters()[1].value < 0.0);
-        let after = studio
+        let (after, _) = studio
             .receiver
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
@@ -2646,7 +2878,7 @@ mod tests {
         studio.quality = 0.25;
         studio.iterations = 96;
         studio.video_options.fps = 9;
-        studio.video_options.seconds = 1;
+        studio.video_options.seconds = 1.0;
         for (name, start, middle, end) in [("a", -0.123, -0.42, -0.61), ("b", 0.745, 0.5, 0.29)] {
             studio
                 .timeline
@@ -2665,7 +2897,7 @@ mod tests {
                 .unwrap();
         }
 
-        let output = context.run_ui(input(vec![]), |ui| studio.draw(ui));
+        let output = headless(&context, input(vec![]), |ui| studio.draw(ui));
         let scrub_label = output
             .shapes
             .iter()
@@ -2692,7 +2924,8 @@ mod tests {
             .expect("the scrub control has a visible rail");
         let pointer = rail.left_center() + egui::vec2(rail.width() * 0.68, 0.0);
         for pressed in [true, false] {
-            let _ = context.run_ui(
+            let _ = headless(
+                &context,
                 input(vec![
                     egui::Event::PointerMoved(pointer),
                     egui::Event::PointerButton {
@@ -2721,7 +2954,7 @@ mod tests {
         } else {
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let image = studio.receiver.recv_timeout(remaining).unwrap();
+                let (image, _) = studio.receiver.recv_timeout(remaining).unwrap();
                 if image.generation == generation && !image.preview {
                     break Arc::new(image);
                 }
@@ -2792,7 +3025,7 @@ mod tests {
         studio.video_options.width = 320;
         studio.video_options.height = 180;
         studio.video_options.fps = 24;
-        studio.video_options.seconds = 2;
+        studio.video_options.seconds = 2.0;
         studio.video_options.zoom_change = 0.5;
         studio.video_options.checkpoints = true;
         studio.video_options.output = dir.path().join("test.mp4").to_string_lossy().into_owned();
@@ -2816,7 +3049,11 @@ mod tests {
         }
         drop(studio);
         assert!(!dir.path().join("test.mp4").exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let remaining: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(remaining, vec![folder.clone()]);
         let mut snapshot = Project::read(&folder.join("resume.mandelbrot")).unwrap();
         let request = snapshot.checkpoint_request().unwrap();
         assert_eq!(request.options.iterations, 128);
@@ -2846,7 +3083,7 @@ mod tests {
             .join("video.mp4")
             .to_string_lossy()
             .into_owned();
-        let result = context.run_ui(input(vec![]), |ui| studio.video_controls(ui));
+        let result = headless(&context, input(vec![]), |ui| studio.video_controls(ui));
         assert!(!result.shapes.is_empty());
         studio.start_video(&context, VideoJob::Export);
         assert!(studio.active_video.is_some());

@@ -1,10 +1,10 @@
-# Mandelbrot Studio
+# GenBrot
 
 An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](https://github.com/Divetoxx/Mandelbrot/releases/tag/v6.1.0). It draws a quick preview while you move and then refines the image in the background. The generated image is a mathematical escape-time visualization; pixels that have not escaped by the selected iteration limit are shown dark, not proven to be members of the set.
 
 ## Run
 
-On Windows, launch `target\release\mandelbrot-studio.exe`, or build and run with a recent Rust toolchain:
+On Windows, launch `target\release\genbrot.exe`, or build and run with a recent Rust toolchain:
 
 ```powershell
 cargo run --release
@@ -14,19 +14,27 @@ Select **CPU** or **GPU** under **Fractal processor** in **Detail** or **Video E
 
 ## Appearance
 
-Open the theme menu in the top bar and choose **Golden Orbit** for gold accents with two side panels or **Tidal Bloom** for a teal theme with tabbed controls. Set **Background opacity** from 0 to 100%. The mirrored pattern appears only behind the controls. **Left** and **Right** toggle the panels. Narrow windows show one side at a time. Appearance settings are kept locally across launches. Windows uses installed Roboto and Roboto Mono fonts, with the bundled UI fonts as fallbacks.
+Open **Themes** for 14 colour schemes with mirrored backgrounds. Use **Background opacity** to set the strength of the pattern, **Left** and **Right** to show or hide panels and **Tabbed sidebar** to group the controls. Changing theme keeps your layout. Narrow windows show one side at a time. Confirmation dialogues, export checks and track mapping follow the theme. The operating system provides the file pickers.
+
+GenBrot reads the existing Mandelbrot Studio preference, recovery and preset folders. Windows uses installed Roboto and Roboto Mono fonts, with the bundled UI fonts as fallbacks. The [pixel-art collection](assets/GenBrot-designs.png) includes twelve editable [icons](assets/icons) and [wordmarks](assets/logos). Sea Glass is the default app icon.
+
+## Palettes and colour-vision previews
+
+In **Colours**, type a name or a family in **Find palette** and open the palette list. Select a star to pin a palette and use **Favourites** to filter the list. **Create palette from current** copies the gradient into editable stops. Enter a unique name and select **Save copy** to add the gradient to your local library. Projects retain the actual colours even on a computer without your library.
+
+Choose **Protanopia**, **Deuteranopia**, **Tritanopia** or **Greyscale** for an approximate colour-vision preview of the swatches and canvas. **Original colours** resets the view. PNG, inspector and MP4 output always use your chosen colours.
 
 ## Controls
 
-- Use the horizontal and vertical pan sliders, or drag the image to pan. Pan slider handles return to the centre when released, so they can move any distance; movement follows the current zoom and preserves deep-zoom precision. Scroll over the image to zoom towards the pointer.
+- Use the horizontal and vertical pan sliders, or drag the image to pan. Pan slider handles return to the centre when released, so they can move any distance; movement follows the current zoom and preserves deep-zoom precision. Scroll or pinch over the image to zoom towards the pointer. **Zoom settings** adjusts sensitivity and smoothing. Set smoothing to 0 ms for an immediate response. The view moves with a low-resolution preview and refines when it settles.
 - Set the logarithmic zoom with the slider or the `10^` number. As the zoom increases, the slider's range expands. Magnification is relative to the initial image height.
 - Choose a preset from **Jump to a location**. All nine original deep samples use coordinates published with v6.1.0; demanding locations may require increasing the iteration slider.
 - Increase **Iterations** to reveal detail in difficult regions. Increase **Render size** for a sharper image, or enable supersampling for smoother edges; both increase render time.
 - Adjust the antialiasing slider to choose from 1×1 through 8×8 samples per pixel.
-- Change the palette, shift, band density, brightness, or interior colour without recalculating the fractal. **Create palette from current** lets you add, remove, and edit colour stops using RGB sliders. **Animate colours** rotates the cached palette; its speed slider sets cycles per second, with zero stopping the movement.
+- Browse 48 palettes in six groups with gradient previews. Change the palette, shift, band density, brightness or interior colour without recalculating the fractal. **Create palette from current** lets you add, remove, and edit colour stops using RGB sliders. **Animate colours** rotates the cached palette; its speed slider sets cycles per second, with zero stopping the movement.
 - Open **My saved presets** to name and save your current coordinates, palette and detail settings for reuse. Presets are stored locally in `%APPDATA%\Mandelbrot Studio\presets.json` on Windows.
 - Open **Precise coordinates** to paste decimal real and imaginary coordinates and apply them. Drag the **↔** handle next to either value to adjust it at the current zoom; the sensitivity slider controls how far it moves per pixel. Unapplied text is preserved until applied or replaced with **Use current**.
-- **PNG** saves the completed render to `Pictures\Mandelbrot Studio`. Pause playback and wait for the full preview to finish. The button saves the displayed pixels, including the visible colour phase, in the background at the preview resolution. PNG results appear separately from project and video messages.
+- **PNG** saves the completed render to `Pictures\GenBrot`. Pause playback and wait for the full preview to finish. The button saves the displayed pixels, including the visible colour phase, in the background at the preview resolution. PNG results appear separately from project and video messages.
 
 The preview may use fewer iterations than the requested final render. Rapid changes cancel obsolete work. Rendering is paused when the window is minimized; it resumes when restored. Live rendering quality is capped at 1600 × 1200 pixels; 8×8 supersampling uses 64 independent sub-samples per pixel and can be substantially slower and more memory-intensive.
 
@@ -80,9 +88,17 @@ Set the output resolution, detail and timing under **Export video**, then move t
 1. Select **Export video** on the top bar. Your current palette and interior colour are captured when you start the export.
 2. For a colour animation or a zoom around the current centre, leave the camera captures clear and adjust **Zoom change** and **Colour speed**. Zoom change is in powers of ten; colour speed is in palette cycles per second and can be negative.
 3. For a custom camera path, navigate to the desired start and select **Capture start**, then navigate to the desired end and select **Capture end**. The video interpolates the exact stored coordinates and zoom between them. **Clear start** or **Clear end** switches that endpoint back to its default.
-4. Set duration, FPS, even output width and height, encoder, quality and encoder detail. Iterations and antialiasing match the live view by default; clear **Match live iterations and antialiasing** to set separate export values. **Copy live detail settings** also copies the current colour-animation speed.
-5. Check the FFmpeg executable and output path, then select **Export video with FFmpeg**. FFmpeg is found on `PATH` by default; you can also enter the path to `ffmpeg.exe`. Output defaults to `Videos\Mandelbrot Studio`.
+4. Set **Forward duration**, FPS, **Repeat count**, **Ping-pong**, even output width and height, encoder, quality and encoder detail. Iterations and antialiasing match the live view by default; clear **Match live iterations and antialiasing** to set separate export values. **Copy live detail settings** also copies the current colour-animation speed.
+5. Check the FFmpeg executable and output path, then select **Export video with FFmpeg**. FFmpeg is found on `PATH` by default; you can also enter the path to `ffmpeg.exe`. Output defaults to `Videos\GenBrot`.
 6. Before encoding, the app tests a frame with the chosen FFmpeg encoder, checks free space and shows the destination, frame count and checkpoint compatibility. GPU checks use a small sample at the requested scale on the first, middle and last frames. Detail and processor requirements can change between those samples. Review the settings and choose **Start export**.
+
+**Repeat count** sets the total number of plays from 1 to 20. Forward repeats jump back to the start, so choose matching endpoints for a seamless loop. **Ping-pong** reverses the camera, colour and formula motion without repeating the turning frames. Four frames played twice become `A B C D C B A B C D C B`. The controls show the resulting duration and frame count. These repeats are encoded into the MP4 and work in any player.
+
+Use **Target length** and **Fit to duration** to find the closest whole-frame timing for the selected FPS, repeat count and ping-pong setting. The complete video readout shows the actual duration. The minimum is one source frame and the maximum forward pass is 300 seconds.
+
+Select **Compare first and last frames** to inspect the join. **Loop blend** eases the last frames of a forward pass into the first image. At zero frames it leaves the ending unchanged. The blend is a crossfade and can show both images during the transition. Ping-pong bypasses it. Checkpoint files contain original frames so you can adjust the blend and reuse them.
+
+Scrub the full sequence on the timeline. Editing a source key affects every repeat. Saving the project preserves your position including the repeat and direction. With checkpoints enabled, repeated plays reuse the same forward frames.
 
 The storage figure is the uncompressed size of all checkpoint pixels. PNG compression, previously saved frames, filesystem overhead and the final MP4 affect actual space requirements. Both draft and final exports need a valid MP4 path.
 
@@ -94,9 +110,17 @@ With a custom formula active, export uses the formula and keyframes at the momen
 
 The app supports H.264 via FFmpeg's `libx264` software encoder or `h264_nvenc` NVIDIA encoder. The encoder must be available in the selected FFmpeg build; NVIDIA encoding also requires a working supported driver and GPU. Lower quality numbers mean higher quality, except NVIDIA's value `0` selects its automatic setting. Output uses the widely compatible `yuv420p` format and has no audio.
 
-Exports continue when the window is minimised and stop when the application closes. Choose **Generate a new output name** to make a second video with the same settings. The supported output limit is 3840 × 2160, 120 FPS, 300 seconds, and 8×8 sampling, with a 1536 MiB limit on the sample buffer. A colour-only animation at a fixed location reuses its fractal calculation.
+Exports continue when the window is minimised and stop when the application closes. Choose **Generate a new output name** to make a second video with the same settings. The supported output limit is 3840 × 2160, 120 FPS, 300 seconds per forward pass, and 8×8 sampling, with a 1536 MiB limit on the sample buffer. A colour-only animation at a fixed location reuses its fractal calculation.
+
+### Export queue
+
+Give each output a separate filename. Select **Add to queue** to capture the current scene, camera, animation, encoder and rendering settings. Continue editing, add further snapshots, move a job up or remove it. **Run queue** starts the waiting jobs in order as soon as the current worker becomes idle. Each job checks its destination, space, checkpoints and encoder immediately before starting. A conflict or uncertain disk space prompts for review. See **Queue results** for completions and failures.
+
+**Pause after current** holds waiting jobs without interrupting the active one. The queue holds up to 64 waiting jobs in memory for this session. Closing the app clears waiting jobs. Use frame checkpoints to resume interrupted exports and save projects to keep settings between sessions.
 
 ## Precision and performance
+
+With GPU selected, the zoom controls show the estimated single-precision limit for the canvas. Export controls show limits at the start and end of the camera path. Larger output sizes and higher sampling can make the switch to CPU occur earlier. Formula and hardware limitations can also trigger fallback before the indicated zoom.
 
 The CPU uses double-precision iteration at lower magnifications. For the built-in Mandelbrot at `10^9` it switches to a reference orbit computed in 832-bit fixed-point arithmetic, with double-precision perturbations and rebasing for each pixel. Coordinates retain their fixed-point precision while panning and zooming. The built-in zoom control reaches `10^200`.
 
@@ -120,6 +144,7 @@ cargo run --release -- --render-sample julia.png julia
 cargo run --release -- --compare-renderers
 cargo run --release -- --export-test formula.mp4 formula gpu
 cargo run --release -- --export-test draft-example.mp4 formula gpu draft
+cargo run --release -- --export-test loop.mp4 zoom gpu repeat blend checkpoints
 ```
 
 The sample commands run without opening a window. The tests compare selected perturbation results at `1e-100` and `1e-180` offsets against independent high-precision per-pixel iteration, check precise coordinate handling and cursor-centred zooming, and verify cancellation. These are useful checks, not exhaustive proof for every deep location.

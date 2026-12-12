@@ -3,6 +3,9 @@
 *.mp4
 *.frames/
 *.png
+!/assets/genbrot.png
+!/assets/GenBrot-designs.png
+/assets/GenBrot-icons.zip
 *.mandelbrot
 *.mandelbrot.lock
 *.pdb

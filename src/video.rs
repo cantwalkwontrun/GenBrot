@@ -2,12 +2,14 @@
 //! FFmpeg encodes them; no shell is involved and existing output is protected.
 
 mod checkpoint;
+mod loops;
+pub use loops::blend;
 mod preflight;
 pub use preflight::Preflight;
 
 use crate::formula::{Formula, MAX_FORMULA_ZOOM};
 use crate::fractal::{self, Backend, ColourSettings, RenderRequest, Rendered, View};
-use crate::timeline::{Interpolation, Position, Timing, Tracks};
+use crate::timeline::{Interpolation, MAX_REPEATS, Position, Repeats, Timing, Tracks};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,7 +42,13 @@ pub struct VideoOptions {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    pub seconds: u32,
+    pub seconds: f64,
+    #[serde(default = "one_pass")]
+    pub repeat_count: u32,
+    #[serde(default)]
+    pub ping_pong: bool,
+    #[serde(default)]
+    pub blend_frames: u32,
     pub iterations: u32,
     pub samples: usize,
     pub quality: u32,
@@ -60,6 +68,10 @@ fn default_ffmpeg() -> String {
     "ffmpeg".into()
 }
 
+fn one_pass() -> u32 {
+    1
+}
+
 impl Default for VideoOptions {
     fn default() -> Self {
         let root = std::env::var_os("USERPROFILE")
@@ -74,7 +86,10 @@ impl Default for VideoOptions {
             width: 1280,
             height: 720,
             fps: 30,
-            seconds: 10,
+            seconds: 10.0,
+            repeat_count: one_pass(),
+            ping_pong: false,
+            blend_frames: 0,
             iterations: 600,
             samples: 1,
             quality: 20,
@@ -87,8 +102,8 @@ impl Default for VideoOptions {
             checkpoints: false,
             output: root
                 .join("Videos")
-                .join("Mandelbrot Studio")
-                .join(format!("mandelbrot-{stamp}.mp4"))
+                .join("GenBrot")
+                .join(format!("genbrot-{stamp}.mp4"))
                 .to_string_lossy()
                 .into_owned(),
         }
@@ -96,6 +111,28 @@ impl Default for VideoOptions {
 }
 
 impl VideoOptions {
+    pub fn timing(&self) -> Timing {
+        Timing {
+            fps: self.fps,
+            seconds: self.seconds,
+        }
+    }
+
+    pub fn repeats(&self) -> Repeats {
+        Repeats {
+            count: self.repeat_count,
+            ping_pong: self.ping_pong,
+        }
+    }
+
+    pub fn output_frames(&self) -> u32 {
+        self.repeats().frames(self.timing())
+    }
+
+    pub fn output_seconds(&self) -> f64 {
+        f64::from(self.output_frames()) / f64::from(self.fps.max(1))
+    }
+
     pub fn validate_settings(&self) -> Result<(), String> {
         if !(64..=3840).contains(&self.width)
             || !(64..=2160).contains(&self.height)
@@ -104,11 +141,9 @@ impl VideoOptions {
         {
             return Err("Video width and height must be even and within 64–3840 × 64–2160.".into());
         }
-        if !(Timing {
-            fps: self.fps,
-            seconds: self.seconds,
-        })
-        .is_valid()
+        if !self.timing().is_valid()
+            || self.blend_frames > self.timing().last_frame()
+            || !(1..=MAX_REPEATS).contains(&self.repeat_count)
             || !(32..=500_000).contains(&self.iterations)
             || !(1..=8).contains(&self.samples)
             || self.quality > 51
@@ -143,7 +178,12 @@ impl VideoRequest {
         let scale = (854.0 / width).min(480.0 / height).min(1.0).max(minimum);
         options.width = ((width * scale / 2.0).round() as u32 * 2).max(64);
         options.height = ((height * scale / 2.0).round() as u32 * 2).max(64);
+        let ratio = options.blend_frames as f64 / options.timing().frames() as f64;
+        let total = options.output_seconds();
         options.fps = options.fps.min(15);
+        options.fit_duration(total);
+        options.blend_frames = ((ratio * f64::from(options.timing().frames())).round() as u32)
+            .min(options.timing().last_frame());
         options.samples = 1;
         options.quality = 26;
         options.encoding_speed = 2;
@@ -166,10 +206,7 @@ impl VideoRequest {
     }
 
     pub fn timing(&self) -> Timing {
-        Timing {
-            fps: self.options.fps,
-            seconds: self.options.seconds,
-        }
+        self.options.timing()
     }
 
     pub fn camera_within_formula_limit(&self) -> bool {
@@ -306,7 +343,7 @@ fn validate_output_name(output: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate(request: &VideoRequest) -> Result<(), String> {
+pub(crate) fn validate(request: &VideoRequest) -> Result<(), String> {
     validate_render(request)?;
     let options = &request.options;
     if options.ffmpeg.trim().is_empty() || options.output.trim().is_empty() {
@@ -384,7 +421,11 @@ pub fn estimate(request: &VideoRequest, control: &VideoControl) -> Result<String
         slowest = slowest.max(elapsed);
         measured += 1;
     }
-    let count = f64::from(timing.frames());
+    let count = f64::from(if request.options.checkpoints {
+        timing.frames()
+    } else {
+        request.options.output_frames()
+    });
     let low = format_duration(fixed + fastest.mul_f64(count));
     let high = format_duration(fixed + slowest.mul_f64(count));
     let duration = if low == high {
@@ -396,7 +437,7 @@ pub fn estimate(request: &VideoRequest, control: &VideoControl) -> Result<String
         processor = "GPU and CPU fallback".into();
     }
     Ok(format!(
-        "Estimated render time {duration} · {processor} from {measured} sample frames. Encoding and checkpoint writes add time."
+        "Estimated render time {duration} · {processor} from {measured} sample frames. Encoding and checkpoint reads and writes add time."
     ))
 }
 
@@ -410,6 +451,20 @@ pub struct ExportProgress {
 
 fn same_view(a: &View, b: &View) -> bool {
     a.re == b.re && a.im == b.im && a.zoom == b.zoom
+}
+
+// A wrapper or incorrectly selected executable can exit successfully without
+// producing an MP4, leaving our originally empty temporary file in place.
+fn check_mp4_header(path: &Path) -> Result<(), String> {
+    let mut header = [0; 12];
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read video. {e}"))?;
+    if file.read_exact(&mut header).is_err() || &header[4..8] != b"ftyp" {
+        return Err(
+            "FFmpeg finished without writing an MP4 header. Check the executable and output drive."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn ffmpeg_command(options: &VideoOptions, temp_path: &Path, stderr: std::fs::File) -> Command {
@@ -462,6 +517,31 @@ fn configure_encoder(cmd: &mut Command, options: &VideoOptions) {
     }
 }
 
+// TempPath's normal best-effort cleanup cannot report a locked output.
+fn discard_temporary(path: tempfile::TempPath) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::fs::remove_file(&path) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not remove temporary file {}. {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn monitor_cancellation(
     control: Arc<VideoControl>,
     child: Arc<Mutex<Child>>,
@@ -477,7 +557,17 @@ fn monitor_cancellation(
                 .wait(finished)
                 .unwrap_or_else(|error| error.into_inner());
         }
+        // Give FFmpeg time to release its output after the writer closes stdin.
+        // On Windows the configured executable can be a launcher, so killing
+        // it immediately can leave its encoder holding the temporary file.
         if !*finished && control.is_cancelled() {
+            let (finished, _) = control
+                .wake
+                .wait_timeout_while(finished, Duration::from_millis(500), |done| !*done)
+                .unwrap_or_else(|error| error.into_inner());
+            if *finished {
+                return;
+            }
             drop(finished);
             if let Ok(mut child) = child.lock() {
                 let _ = child.kill();
@@ -531,21 +621,23 @@ where
     let child = Arc::new(Mutex::new(child));
     let monitor = monitor_cancellation(Arc::clone(&control), Arc::clone(&child));
     let timing = request.timing();
-    let frames = timing.frames();
+    let frames = options.output_frames();
     let static_scene = request.static_geometry();
     let mut cached: Option<Rendered> = None;
     let mut last_report = Instant::now() - Duration::from_secs(1);
     let start = Instant::now();
     let mut reused = 0_u32;
     let mut renderer = String::new();
+    let mut first = Vec::new();
     let rendering_result: Result<(), String> = (|| {
         for index in 0..frames {
             if control.is_cancelled() {
                 return Err("Export cancelled.".into());
             }
-            let position = timing.position(index);
-            let rgba =
-                if let Some(previous) = checkpoints.as_ref().and_then(|store| store.read(index)) {
+            let source = options.repeats().source(timing, index);
+            let position = timing.position(source);
+            let mut rgba =
+                if let Some(previous) = checkpoints.as_ref().and_then(|store| store.read(source)) {
                     reused += 1;
                     previous
                 } else {
@@ -560,10 +652,18 @@ where
                         &request.frame_colours(position),
                     );
                     if let Some(store) = &checkpoints {
-                        store.write(index, &rgba)?;
+                        store.write(source, &rgba)?;
                     }
                     rgba
                 };
+            // Checkpoints hold original colours, so blend changes can reuse them.
+            if index == 0 && options.active_blend() > 0 {
+                first.clone_from(&rgba);
+            }
+            let weight = options.blend_weight(source);
+            if weight > 0.0 {
+                blend(&mut rgba, &first, weight);
+            }
             stdin
                 .write_all(&rgba)
                 .map_err(|e| format!("FFmpeg stopped accepting frames: {e}"))?;
@@ -583,7 +683,8 @@ where
         Ok(())
     })();
     drop(stdin);
-    if (rendering_result.is_err() || control.is_cancelled())
+    if rendering_result.is_err()
+        && !control.is_cancelled()
         && let Ok(mut child) = child.lock()
     {
         let _ = child.kill();
@@ -602,6 +703,7 @@ where
     control.finish();
     let _ = monitor.join();
     if control.is_cancelled() {
+        discard_temporary(temporary)?;
         return Err("Export cancelled.".into());
     }
     let status = status?;
@@ -620,6 +722,7 @@ where
         });
     }
     rendering_result?;
+    check_mp4_header(&temporary)?;
     temporary
         .persist_noclobber(&output)
         .map_err(|error| format!("Cannot publish the finished MP4: {}", error.error))?;
@@ -629,6 +732,91 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_projects_play_once_and_repeat_settings_round_trip() {
+        let mut old = serde_json::to_value(VideoOptions::default()).unwrap();
+        old.as_object_mut().unwrap().remove("repeat_count");
+        old.as_object_mut().unwrap().remove("ping_pong");
+        let mut options: VideoOptions = serde_json::from_value(old).unwrap();
+        assert_eq!(options.repeat_count, 1);
+        assert!(!options.ping_pong);
+        for count in [0, MAX_REPEATS + 1] {
+            options.repeat_count = count;
+            assert!(options.validate_settings().is_err());
+        }
+        options.repeat_count = 3;
+        options.ping_pong = true;
+        assert!(options.validate_settings().is_ok());
+        let restored: VideoOptions =
+            serde_json::from_value(serde_json::to_value(&options).unwrap()).unwrap();
+        assert!(options == restored);
+        assert_eq!(restored.output_frames(), 1794);
+        assert_eq!(restored.output_seconds(), 59.8);
+    }
+
+    #[test]
+    fn empty_and_non_mp4_files_cannot_be_published() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(check_mp4_header(file.path()).is_err());
+        std::fs::write(file.path(), b"not an mp4 header").unwrap();
+        assert!(check_mp4_header(file.path()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264"]
+    fn repeated_mp4_decodes_in_ping_pong_order_and_reuses_only_forward_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = VideoOptions {
+            width: 64,
+            height: 64,
+            fps: 4,
+            seconds: 1.0,
+            iterations: 64,
+            quality: 0,
+            repeat_count: 2,
+            ping_pong: true,
+            checkpoints: true,
+            output: dir.path().join("loop.mp4").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let request = VideoRequest {
+            backend: Backend::Cpu,
+            options,
+            start: View::default(),
+            end: View {
+                zoom: 1.0,
+                ..Default::default()
+            },
+            colours: ColourSettings::default(),
+            formula: None,
+            tracks: Tracks::default(),
+        };
+        let mut summary = (0, 0, 0);
+        let path = export(&request, None, Arc::new(VideoControl::new()), |progress| {
+            summary = (progress.completed, progress.total, progress.reused);
+        })
+        .unwrap();
+        assert_eq!(summary, (12, 12, 8));
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frames: Vec<_> = decoded.stdout.chunks(64 * 64 * 3).collect();
+        assert_eq!(frames.len(), 12);
+        for (frame, source) in [0, 1, 2, 3, 2, 1, 0, 1, 2, 3, 2, 1].into_iter().enumerate() {
+            assert!(frames[frame] == frames[source]);
+        }
+        assert!(frames.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
     #[test]
     fn rejects_odd_dimensions_and_existing_output() {
         let directory = tempfile::tempdir().unwrap();
@@ -680,7 +868,7 @@ mod tests {
             width: 64,
             height: 64,
             fps: 1,
-            seconds: 1,
+            seconds: 1.0,
             output: output.to_string_lossy().into_owned(),
             ffmpeg: directory
                 .path()

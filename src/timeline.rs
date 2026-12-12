@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub const MAX_FPS: u32 = 120;
 pub const MAX_SECONDS: u32 = 300;
+pub const MAX_REPEATS: u32 = 20;
 const MAX_KEYS_PER_TRACK: usize = 512;
 const TICKS: u32 = 1_000_000;
 
@@ -32,15 +33,57 @@ impl Position {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Timing {
     pub fps: u32,
-    pub seconds: u32,
+    pub seconds: f64,
+}
+
+/// Output time runs forwards. Keys and colour phase always follow the
+/// source frame, including on a reverse pass and after a loop wraps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Repeats {
+    pub count: u32,
+    pub ping_pong: bool,
+}
+
+impl Default for Repeats {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            ping_pong: false,
+        }
+    }
+}
+
+impl Repeats {
+    fn cycle(self, timing: Timing) -> u32 {
+        if self.ping_pong && timing.frames() > 1 {
+            // Omit both duplicated turning points: A B C D C B | A B ...
+            timing.last_frame().saturating_mul(2)
+        } else {
+            timing.frames()
+        }
+    }
+
+    pub fn frames(self, timing: Timing) -> u32 {
+        self.cycle(timing).saturating_mul(self.count).max(1)
+    }
+
+    pub fn source(self, timing: Timing, output: u32) -> u32 {
+        let cycle = self.cycle(timing);
+        let index = output % cycle;
+        if index >= timing.frames() {
+            cycle - index
+        } else {
+            index
+        }
+    }
 }
 
 impl Timing {
     pub fn frames(self) -> u32 {
-        self.fps.saturating_mul(self.seconds).max(1)
+        ((f64::from(self.fps) * self.seconds).round() as u32).max(1)
     }
 
     pub fn last_frame(self) -> u32 {
@@ -73,7 +116,9 @@ impl Timing {
     }
 
     pub fn is_valid(self) -> bool {
-        (1..=MAX_FPS).contains(&self.fps) && (1..=MAX_SECONDS).contains(&self.seconds)
+        (1..=MAX_FPS).contains(&self.fps)
+            && self.seconds > 0.0
+            && self.seconds <= f64::from(MAX_SECONDS)
     }
 }
 
@@ -417,7 +462,7 @@ impl Tracks {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedTimeline {
     pub fps: u32,
-    pub seconds: u32,
+    pub seconds: f64,
     pub tracks: Tracks,
 }
 
@@ -467,7 +512,7 @@ mod tests {
     fn retiming_a_key_preserves_both_values_on_a_collision() {
         let timing = Timing {
             fps: 11,
-            seconds: 1,
+            seconds: 1.0,
         };
         let mut tracks = Tracks::default();
         tracks.set_key("a", Position::START, 0.0).unwrap();
@@ -513,7 +558,7 @@ mod tests {
                     &selected,
                     Timing {
                         fps: 11,
-                        seconds: 1
+                        seconds: 1.0
                     },
                     5
                 )
@@ -525,7 +570,7 @@ mod tests {
                 &selected,
                 Timing {
                     fps: 11,
-                    seconds: 1,
+                    seconds: 1.0,
                 },
                 -1,
             )
@@ -545,7 +590,7 @@ mod tests {
     fn group_drag_snaps_each_hold_key_to_the_export_frame() {
         let t = Timing {
             fps: 30,
-            seconds: 1,
+            seconds: 1.0,
         };
         let mut tracks = Tracks::default();
         tracks.set_key("a", t.position(0), 0.).unwrap();
@@ -567,10 +612,49 @@ mod tests {
     }
 
     #[test]
+    fn repeated_timing_never_duplicates_turning_points() {
+        let timing = Timing {
+            fps: 4,
+            seconds: 1.0,
+        };
+        let sequence = |timing, ping_pong| {
+            let loops = Repeats {
+                count: 2,
+                ping_pong,
+            };
+            (0..loops.frames(timing))
+                .map(|frame| loops.source(timing, frame))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sequence(timing, false), [0, 1, 2, 3, 0, 1, 2, 3]);
+        assert_eq!(sequence(timing, true), [0, 1, 2, 3, 2, 1, 0, 1, 2, 3, 2, 1]);
+        assert_eq!(
+            sequence(
+                Timing {
+                    fps: 1,
+                    seconds: 1.0
+                },
+                true
+            ),
+            [0, 0]
+        );
+        assert_eq!(
+            sequence(
+                Timing {
+                    fps: 2,
+                    seconds: 1.0
+                },
+                true
+            ),
+            [0, 1, 0, 1]
+        );
+    }
+
+    #[test]
     fn exported_frames_map_back_to_the_same_scrub_positions() {
         let timing = Timing {
             fps: MAX_FPS,
-            seconds: MAX_SECONDS,
+            seconds: f64::from(MAX_SECONDS),
         };
         assert_eq!(timing.position(0), Position::START);
         assert_eq!(timing.position(timing.last_frame()), Position::END);

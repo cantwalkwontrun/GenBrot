@@ -128,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let output = args
             .get(2)
-            .ok_or("usage: --export-test OUTPUT.mp4 [zoom|nvidia|formula] [gpu] [checkpoints] [draft|estimate]")?;
+            .ok_or("usage: --export-test OUTPUT.mp4 [zoom|nvidia|formula] [gpu] [checkpoints] [repeat] [ping-pong] [blend] [draft|estimate]")?;
         let mode = args.get(3).map(String::as_str).unwrap_or("colour");
         let flag = |name| args.iter().skip(4).any(|arg| arg == name);
         let draft = flag("draft");
@@ -158,9 +158,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             width: if draft { 1920 } else { 320 },
             height: if draft { 1080 } else { 180 },
             fps: if draft { 30 } else { 8 },
-            seconds: 1,
+            seconds: 1.0,
             iterations: 128,
             checkpoints: flag("checkpoints"),
+            repeat_count: if flag("repeat") { 2 } else { 1 },
+            ping_pong: flag("ping-pong"),
+            blend_frames: if flag("blend") { 3 } else { 0 },
             colour_speed: if mode == "formula" { 0.0 } else { 0.04 },
             output: output.clone(),
             samples: if mode == "ssaa" { 8 } else { 1 },
@@ -229,11 +232,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([850.0, 600.0])
+            .with_icon(app::brand_icon_data())
             .with_visible(!smoke),
         ..Default::default()
     };
     eframe::run_native(
-        "Mandelbrot Studio",
+        "GenBrot",
         options,
         Box::new(move |cc| {
             if smoke {
