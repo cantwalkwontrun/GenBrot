@@ -203,10 +203,11 @@ impl TimelineEditor {
             let output = self.output_frame(timing);
             ui.label(
                 RichText::new(format!(
-                    "{:.2} s  ·  Frame {} / {}",
+                    "{:.2} s  ·  Frame {} / {}  ·  Source {}",
                     f64::from(output) / f64::from(timing.fps),
                     output + 1,
-                    output_frames
+                    output_frames,
+                    timing.frame(self.position) + 1
                 ))
                 .color(TEXT_DIM),
             )
@@ -281,12 +282,20 @@ impl TimelineEditor {
     ) {
         ui.horizontal(|ui| {
             let selected = self.selected.as_deref() == Some(parameter.name.as_str());
-            let label = egui::Button::new(RichText::new(&parameter.name).monospace())
+            let track = self.tracks.track(&parameter.name);
+            let source = timing.frame(self.position);
+            let value = track.and_then(|t| t.sample(timing.position(source))).unwrap_or(parameter.value);
+            let collision = track.is_some_and(|t| t.has_collision(timing));
+            let mut text = RichText::new(format!("{} {value:.4}", parameter.name)).monospace();
+            if collision {
+                text = text.color(ui.visuals().warn_fg_color);
+            }
+            let label = egui::Button::new(text)
                 .selected(selected)
                 .wrap_mode(egui::TextWrapMode::Truncate);
             if ui
                 .add_sized([100.0, 22.0], label)
-                .on_hover_text(&parameter.name)
+                .on_hover_text(format!("{} = {value} at source frame {}{}",parameter.name,source+1,if collision {"\nMultiple keys share a frame. Move the highlighted keys apart or increase FPS."}else{""}))
                 .clicked()
             {
                 self.clear_selection();
@@ -374,7 +383,6 @@ impl TimelineEditor {
                 );
             }
 
-            let track = self.tracks.track(&parameter.name);
             let colour = if index % 2 == 1 {
                 Color32::from_rgb(189, 160, 239)
             } else {
@@ -385,6 +393,7 @@ impl TimelineEditor {
                 rail.center().y,
                 Stroke::new(1., colour.gamma_multiply(0.4)),
             );
+            let track = self.tracks.track(&parameter.name);
             let nearest_key = |pointer: egui::Pos2| {
                 track?
                     .keys()
@@ -404,7 +413,9 @@ impl TimelineEditor {
                 .flatten()
                 .and_then(|pointer| nearest_key(pointer).map(|key| (pointer, key)));
             if let Some(track) = track {
-                for key in track.keys() {
+                for (i,key) in track.keys().iter().enumerate() {
+                    let collides=collision && [i.checked_sub(1),Some(i+1)].into_iter().flatten()
+                        .filter_map(|j|track.keys().get(j)).any(|other|timing.frame(other.position)==timing.frame(key.position));
                     let center = pos2(x_at(key.position), rail.center().y);
                     let points = vec![
                         center + vec2(0.0, -5.0),
@@ -420,7 +431,7 @@ impl TimelineEditor {
                         ui.painter()
                             .circle_stroke(center, 8.0, Stroke::new(1.5, Color32::WHITE));
                     }
-                    let colour = if selected && key.position == self.position {
+                    let colour = if collides {ui.visuals().warn_fg_color} else if selected && key.position == self.position {
                         Color32::WHITE
                     } else {
                         colour
@@ -775,7 +786,9 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == name => {
+                    egui::Shape::Text(text)
+                        if text.galley.job.text.split_whitespace().next() == Some(name) =>
+                    {
                         Some(text.pos + text.galley.rect.center().to_vec2())
                     }
                     _ => None,

@@ -92,7 +92,7 @@ impl Studio {
     }
 
     pub(super) fn history_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.mapping.is_some() || ctx.egui_wants_keyboard_input() {
+        if self.mapping.is_some() || ctx.text_edit_focused() {
             return;
         }
         use egui::{Key, Modifiers};

@@ -53,6 +53,11 @@ pub struct Project {
     pub scene: UserPreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_draft: Option<[String; 2]>,
+    // Undo-only state. Treat drafts from disk conservatively.
+    #[serde(skip)]
+    pub draft_conflict: Option<bool>,
+    #[serde(skip)]
+    pub inactive: std::collections::VecDeque<crate::formula::Parameter>,
     pub formula_draft: FormulaSettings,
     pub custom_formula: bool,
     pub tracks: Tracks,
@@ -78,6 +83,8 @@ impl Project {
             version: VERSION,
             scene,
             coordinate_draft: None,
+            draft_conflict: None,
+            inactive: Default::default(),
             formula_draft,
             custom_formula: false,
             tracks: Tracks::default(),

@@ -19,7 +19,7 @@ impl Checkpoints {
         // Match the mathematical input and the frame grid, independently of encoding settings.
         serde_json::to_vec(&serde_json::json!({
             "frame_format": 3,
-            "renderer_revision": 3,
+            "renderer_revision": 4,
             "backend": request.backend,
             "start": SavedView::from(&request.start),
             "end": SavedView::from(&request.end),
@@ -68,6 +68,35 @@ impl Checkpoints {
     pub fn inspect(request: &VideoRequest) -> Result<bool, String> {
         let folder = PathBuf::from(format!("{}.frames", request.options.output.trim()));
         Self::compatible(&folder, &Self::manifest(request)?)
+    }
+
+    pub(super) fn scan(
+        request: &VideoRequest,
+        control: &super::VideoControl,
+    ) -> Result<String, String> {
+        let count = request.timing().frames();
+        if !Self::inspect(request)? {
+            return Ok(format!("New render · {count} missing · {count} to render"));
+        }
+        let store = Self::open(request)?;
+        let (mut usable, mut missing, mut corrupt) = (0, 0, 0);
+        for i in 0..count {
+            if control.is_cancelled() {
+                return Err("Scan cancelled.".into());
+            }
+            let path = store.frame_path(i);
+            if !path.exists() && !path.with_extension("crc").exists() {
+                missing += 1;
+            } else if store.read(i).is_some() {
+                usable += 1;
+            } else {
+                corrupt += 1;
+            }
+        }
+        Ok(format!(
+            "Compatible · {usable} verified · {missing} missing · {corrupt} corrupt · {} of {count} to render",
+            missing + corrupt
+        ))
     }
 
     pub fn open(request: &VideoRequest) -> Result<Self, String> {
@@ -207,7 +236,7 @@ mod tests {
         std::fs::write(&path, previous).unwrap();
         let mut current: serde_json::Value = serde_json::from_slice(previous).unwrap();
         current["frame_format"] = 3.into();
-        current["renderer_revision"] = 3.into();
+        current["renderer_revision"] = 4.into();
         let bytes = serde_json::to_vec(&current).unwrap();
         assert!(Checkpoints::compatible(dir.path(), &bytes).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), previous);

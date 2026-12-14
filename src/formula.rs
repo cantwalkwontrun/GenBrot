@@ -299,8 +299,10 @@ impl Formula {
                         other => other,
                     })
                     .collect(),
+                expression.1.clone(),
             );
-            let mut code = bound.shader_instructions();
+            let mut precise = Vec::new();
+            let mut code = bound.fold(Some(&mut precise));
             for index in 0..code.len() {
                 if !matches!(code[index], Pixel) {
                     continue;
@@ -316,8 +318,15 @@ impl Formula {
                 if !offset.is_finite() {
                     return None;
                 }
-                let x = view.re.add(&Fixed::from_f64(sign * offset.re)).to_f64();
-                let y = view.im.add(&Fixed::from_f64(sign * offset.im)).to_f64();
+                let (mut dx, mut dy) = precise[index + 1]
+                    .clone()
+                    .unwrap_or_else(|| (Fixed::from_f64(offset.re), Fixed::from_f64(offset.im)));
+                if sign < 0. {
+                    dx.0 = -dx.0;
+                    dy.0 = -dy.0;
+                }
+                let x = view.re.add(&dx).to_f64();
+                let y = view.im.add(&dy).to_f64();
                 let step = view.span();
                 if x.abs().max(y.abs()) * f64::EPSILON > step / 65536.0 {
                     return None;
@@ -325,7 +334,7 @@ impl Formula {
                 code[index + 1] = Constant(Complex64::new(x, y));
                 code[index + 2] = Instruction::Binary(Binary::Add);
             }
-            Some(Expression(code))
+            Some(Expression(code, Default::default()))
         };
         Some(Self {
             program: Arc::new(Program {
@@ -349,8 +358,16 @@ impl Formula {
     pub fn fingerprint(&self) -> String {
         format!(
             "{:?}|{:?}|{:?}|{:?}|{}",
-            self.program.seed.0,
-            self.program.recurrence.0,
+            (
+                &self.program.seed.0,
+                self.program
+                    .seed
+                    .0
+                    .iter()
+                    .any(|i| matches!(i, Instruction::Pixel))
+                    .then_some(&self.program.seed.1)
+            ),
+            (&self.program.recurrence.0, &self.program.recurrence.1),
             self.program.parameter_names,
             self.values,
             self.escape_squared,
@@ -433,7 +450,9 @@ impl Default for Scratch {
     }
 }
 
-struct Expression(Vec<Instruction>);
+// Decimal text indexed by postfix instruction. Only the relative camera
+// rewrite needs it. The per-sample evaluator still reads plain f64 constants.
+struct Expression(Vec<Instruction>, std::collections::BTreeMap<usize, String>);
 
 #[derive(Clone, Copy, Debug)]
 enum Instruction {
@@ -531,18 +550,45 @@ fn small_integer(value: f64) -> Option<i32> {
     (value.fract() == 0.0 && (-32.0..=32.0).contains(&value)).then_some(value as i32)
 }
 
+type Anchor = (crate::fixed::Fixed, crate::fixed::Fixed);
+
 impl Expression {
     // Collapse literal subexpressions in CPU precision before narrowing shader constants.
     // Keep the original instructions for project fingerprints and the CPU evaluator.
     fn shader_instructions(&self) -> Vec<Instruction> {
+        self.fold(None)
+    }
+
+    fn fold(&self, mut exact: Option<&mut Vec<Option<Anchor>>>) -> Vec<Instruction> {
+        use crate::fixed::Fixed;
         use Instruction::{Binary, Constant, Unary};
         let mut code = Vec::with_capacity(self.0.len());
-        for &op in &self.0 {
+        for (index, &op) in self.0.iter().enumerate() {
             let folded = match (op, code.as_slice()) {
                 (Unary(f), [.., Constant(x)]) => Some((1, f.apply(*x))),
                 (Binary(f), [.., Constant(a), Constant(b)]) => Some((2, f.apply(*a, *b))),
                 _ => None,
             };
+            if let Some(stack) = exact.as_deref_mut() {
+                let anchor = match (op, stack.as_slice()) {
+                    (Constant(_), _) => self
+                        .1
+                        .get(&index)
+                        .and_then(|n| Fixed::parse(n).ok())
+                        .map(|x| (x, Fixed::zero())),
+                    (Unary(self::Unary::Negate), [.., Some((x, y))]) => {
+                        Some((Fixed(-&x.0), Fixed(-&y.0)))
+                    }
+                    (Binary(self::Binary::Complex), [.., Some((x, _)), Some((y, _))]) => {
+                        Some((x.clone(), y.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((count, _)) = folded {
+                    stack.truncate(stack.len() - count);
+                }
+                stack.push(anchor);
+            }
             if let Some((count, value)) = folded {
                 code.truncate(code.len() - count);
                 code.push(Constant(value));
@@ -583,7 +629,7 @@ impl Expression {
                 && !matches!(code[last], Constant(_))
             {
                 output.push(Parameter(uniforms.len()));
-                uniforms.push(Expression(code[start..end].to_vec()));
+                uniforms.push(Expression(code[start..end].to_vec(), Default::default()));
                 end = start;
             } else {
                 output.push(code[last]);
@@ -635,7 +681,7 @@ impl Expression {
                             format!("cmul(cmul(v{value}, v{value}), v{value})")
                         }
                         Unary::IntegerPower(power) => format!("cipow(v{value}, {power}i)"),
-                        Unary::Abs => format!("vec2<f32>(length(v{value}), 0.0)"),
+                        Unary::Abs => format!("vec2<f32>(magnitude(v{value}), 0.0)"),
                         Unary::AbsComponents => format!("abs(v{value})"),
                         Unary::Argument => format!("vec2<f32>(phase(v{value}), 0.0)"),
                         Unary::Conjugate => format!("v{value} * vec2<f32>(1.0, -1.0)"),
@@ -701,6 +747,7 @@ struct Parser<'a, 'b> {
     source: &'a str,
     pos: usize,
     instructions: Vec<Instruction>,
+    decimals: std::collections::BTreeMap<usize, String>,
     names: &'b mut Vec<String>,
 }
 
@@ -716,13 +763,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             source,
             pos: 0,
             instructions: Vec::new(),
+            decimals: Default::default(),
             names,
         };
         parser.expression(0, 0)?;
         if parser.peek().is_some() {
             return Err(parser.error("Unexpected input. Use * for multiplication."));
         }
-        Ok(Expression(parser.instructions))
+        Ok(Expression(parser.instructions, parser.decimals))
     }
 
     fn peek(&mut self) -> Option<u8> {
@@ -809,6 +857,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 };
                 if let Some(exponent) = exponent {
                     self.instructions.truncate(rhs_start);
+                    self.decimals.retain(|index, _| *index < rhs_start);
                     self.emit(Instruction::Unary(Unary::IntegerPower(exponent)))?;
                     continue;
                 }
@@ -844,6 +893,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         if !value.is_finite() {
             return Err(self.error("Number is outside the supported range."));
         }
+        self.decimals
+            .insert(self.instructions.len(), self.source[start..self.pos].into());
         self.emit(Instruction::Constant(value.into()))
     }
 
@@ -943,6 +994,7 @@ mod tests {
             settings.escape_radius = 1.;
             let program = settings.compile().unwrap();
             let request = RenderRequest {
+                camera_aspect: None,
                 generation: 1,
                 view: View::default(),
                 formula: Some(settings.snapshot(&program)),
@@ -971,6 +1023,7 @@ mod tests {
         let program = settings.compile().unwrap();
         for x in ["0.3", "-0.3"] {
             let request = RenderRequest {
+                camera_aspect: None,
                 generation: 1,
                 view: View {
                     re: Fixed::parse(x).unwrap(),
@@ -1017,6 +1070,7 @@ mod tests {
         use crate::fractal::{self, RenderRequest, View};
         let generation = AtomicU64::new(1);
         let request = RenderRequest {
+            camera_aspect: None,
             generation: 1,
             view: View::default(),
             formula: Some(computed_seed("z + 0.6 - 0.2")),
@@ -1125,6 +1179,76 @@ mod tests {
     fn all_example_formulas_compile_with_their_slider_defaults() {
         for example in EXAMPLES {
             assert!(example.settings().compile().is_ok(), "{}", example.name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod numeric_regression {
+    use super::*;
+    use crate::fractal::{self, RenderRequest, View};
+    #[test]
+    #[ignore = "requires a hardware compute adapter"]
+    fn scaled_magnitudes_and_negative_powers_match_cpu() {
+        let current = AtomicU64::new(1);
+        for (seed, rule, radius) in [
+            ("1", "log(z*1e-25)-log(1e-25)", 1.5),
+            ("1", "abs(z*1.1e-25)/1.1e-25*2", 1.5),
+            ("50", "50+z^-32", 100.),
+            ("50", "50+z^-24", 100.),
+        ] {
+            let mut s = QUADRATIC.settings();
+            s.seed = seed.into();
+            s.recurrence = rule.into();
+            s.escape_radius = radius;
+            let program = s.compile().unwrap();
+            let req = RenderRequest {
+                generation: 1,
+                width: 8,
+                height: 8,
+                samples: 1,
+                max_iterations: 32,
+                camera_aspect: None,
+                view: View::default(),
+                formula: Some(s.snapshot(&program)),
+            };
+            let cpu = fractal::render(&req, &current, false).unwrap();
+            let gpu = crate::gpu::render(&req, &current, false).unwrap().unwrap();
+            assert!(
+                cpu.values
+                    .iter()
+                    .zip(&gpu.values)
+                    .all(|(a, b)| (*a < 0.) == (*b < 0.)),
+                "{rule}"
+            );
+        }
+    }
+    #[test]
+    fn decimal_anchors_stay_centred() {
+        for n in ["999999.1", "-999999.2", "999999.10000000000000001"] {
+            let mut s = QUADRATIC.settings();
+            s.seed = format!("(c-({n}))*1e11");
+            s.recurrence = "z".into();
+            s.escape_radius = 1.;
+            let p = s.compile().unwrap();
+            let req = RenderRequest {
+                generation: 1,
+                width: 101,
+                height: 101,
+                samples: 1,
+                max_iterations: 32,
+                camera_aspect: None,
+                view: View {
+                    re: crate::fixed::Fixed::parse(n).unwrap(),
+                    zoom: 10.,
+                    ..Default::default()
+                },
+                formula: Some(s.snapshot(&p)),
+            };
+            req.check_precision().unwrap();
+            let field = fractal::render(&req, &AtomicU64::new(1), false).unwrap();
+            assert!(field.values[5100] < 0.);
+            assert_eq!(field.values[5096], field.values[5104]);
         }
     }
 }

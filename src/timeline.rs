@@ -202,6 +202,10 @@ impl Track {
             Err(index) => {
                 let left = self.keys[index - 1];
                 let right = self.keys[index];
+                // A flat track must agree bit-for-bit with the geometry cache.
+                if left.value.to_bits() == right.value.to_bits() {
+                    return Some(left.value);
+                }
                 let t = f64::from(position.0 - left.position.0)
                     / f64::from(right.position.0 - left.position.0);
                 let t = left.easing.unwrap_or(self.interpolation).apply(t);
@@ -210,10 +214,15 @@ impl Track {
         }
     }
 
+    pub fn has_collision(&self, timing: Timing) -> bool {
+        self.keys
+            .windows(2)
+            .any(|k| timing.frame(k[0].position) == timing.frame(k[1].position))
+    }
     fn varies(&self) -> bool {
         self.keys
             .windows(2)
-            .any(|pair| pair[0].value != pair[1].value)
+            .any(|pair| pair[0].value.to_bits() != pair[1].value.to_bits())
     }
 }
 
@@ -660,4 +669,22 @@ mod tests {
         assert_eq!(timing.position(timing.last_frame()), Position::END);
         assert!((0..timing.frames()).all(|frame| timing.frame(timing.position(frame)) == frame));
     }
+}
+
+#[test]
+fn collision_warning_changes_with_frame_rate() {
+    let mut tracks = Tracks::default();
+    tracks.set_key("a", Position::START, 0.).unwrap();
+    tracks
+        .set_key("a", Position::from_fraction(0.1), 1.)
+        .unwrap();
+    let t = tracks.track("a").unwrap();
+    assert!(t.has_collision(Timing {
+        seconds: 1.,
+        fps: 4
+    }));
+    assert!(!t.has_collision(Timing {
+        seconds: 1.,
+        fps: 30
+    }));
 }

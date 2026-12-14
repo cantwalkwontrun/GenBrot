@@ -13,6 +13,7 @@ mod navigation;
 mod output;
 mod project_files;
 mod queue;
+mod recovery;
 #[cfg(test)]
 mod regression;
 mod still;
@@ -233,6 +234,7 @@ pub struct Studio {
     video_status: String,
     video_progress: f32,
     queue: queue::Queue,
+    recovery_browser: Option<recovery::Browser>,
     active_video: Option<ActiveVideo>,
     checked: Option<Box<output::CheckedJob>>,
     inspect: output::Inspector,
@@ -242,6 +244,7 @@ pub struct Studio {
     colour_worker: colour_worker::ColourWorker,
     render_size: (usize, usize),
     detail_size: (usize, usize),
+    preview_info: String,
     needs_render: bool,
     needs_colour: bool,
     rendering: bool,
@@ -397,6 +400,7 @@ impl Studio {
             video_status: String::new(),
             video_progress: 0.0,
             queue: queue::Queue::default(),
+            recovery_browser: None,
             active_video: None,
             checked: None,
             inspect: output::Inspector::default(),
@@ -407,6 +411,7 @@ impl Studio {
             colour_worker: colour_worker::ColourWorker::new(ctx),
             render_size: (0, 0),
             detail_size: (0, 0),
+            preview_info: String::new(),
             needs_render: true,
             needs_colour: false,
             rendering: false,
@@ -752,6 +757,10 @@ impl Studio {
             (self.view.clone(), formula, iterations, samples)
         };
         let job = RenderRequest {
+            camera_aspect: self
+                .timeline
+                .preview
+                .then(|| self.video_options.width as f64 / self.video_options.height as f64),
             generation,
             view,
             formula,
@@ -1027,7 +1036,7 @@ impl Studio {
                     self.animation_speed = preset.animation_speed;
                     self.selected_colour_stop = 0;
                     self.reset_pan_sliders();
-                    self.sync_coordinates_if_clean();
+                    self.sync_coordinates();
                     self.needs_render = true;
                     self.needs_colour = true;
                     self.preset_error = None;
@@ -1084,6 +1093,8 @@ impl Studio {
         project.coordinate_draft = self
             .coordinate_dirty
             .then(|| [self.coordinate_re.clone(), self.coordinate_im.clone()]);
+        project.draft_conflict = self.coordinate_dirty.then_some(self.coordinate_conflict);
+        project.inactive = self.formula.inactive.clone();
         project.custom_formula = self.formula.enabled;
         project.tracks = self.timeline.tracks.clone();
         project.playhead = self.timeline.position;
@@ -1121,6 +1132,7 @@ impl Studio {
         self.backend = project.backend;
         self.formula
             .restore(project.formula_draft, project.custom_formula);
+        self.formula.inactive = project.inactive;
         self.timeline = TimelineEditor::default();
         self.timeline.open = project.timeline_open || project.timeline_preview;
         self.timeline.preview = project.timeline_preview;
@@ -1145,7 +1157,7 @@ impl Studio {
             self.coordinate_re = real;
             self.coordinate_im = imaginary;
             self.coordinate_dirty = true;
-            self.coordinate_conflict = true;
+            self.coordinate_conflict = project.draft_conflict.unwrap_or(true);
         }
         Ok(())
     }
@@ -1198,6 +1210,7 @@ impl Studio {
                 snapshot.scene.real = re.storage_decimal();
                 snapshot.scene.imaginary = im.storage_decimal();
                 snapshot.coordinate_draft = None;
+                snapshot.draft_conflict = None;
             } else {
                 self.project_files.status = "Fix the coordinate entry before saving.".into();
                 return false;
@@ -1247,15 +1260,20 @@ impl Studio {
         if ui.button("Recover autosave…").clicked()
             && let Some(root) = crate::project::recovery_path()
         {
-            let directory = root.with_file_name("Recovery");
-            if let Some(path) = rfd::FileDialog::new()
-                .set_directory(directory)
+            ui.close();
+            self.recovery_browser = Some(recovery::Browser::new(
+                root.with_file_name("Recovery"),
+                0,
+                ui.ctx(),
+            ));
+        }
+        if ui.button("Browse recovery files…").clicked()
+            && let Some(path) = rfd::FileDialog::new()
                 .add_filter("Autosaves", &["mandelbrot"])
                 .pick_file()
-            {
-                ui.close();
-                self.open_project(path, true);
-            }
+        {
+            ui.close();
+            self.open_project(path, true);
         }
         if let Some(path) = crate::project::recovery_path()
             && path.is_file()
@@ -1311,13 +1329,6 @@ impl Studio {
             && let Err(error) = request.make_draft_with_bars(self.pad_drafts)
         {
             self.video_status = error;
-            return;
-        }
-        if job != VideoJob::Estimate
-            && std::path::absolute(request.options.output.trim())
-                .is_ok_and(|p| self.queue.reserved(&p))
-        {
-            self.video_status = "Output already reserved by the queue.".into();
             return;
         }
         let snapshot = if job == VideoJob::Export {
@@ -1389,7 +1400,14 @@ impl Studio {
         snapshot: Option<Project>,
         checking: bool,
     ) {
-        self.queue.destination = std::path::absolute(request.options.output.trim()).ok();
+        if job != VideoJob::Estimate
+            && let Err(error) = self.queue.handoff(&request, &snapshot)
+        {
+            self.video_status = error;
+            self.queue.finish(&self.video_status);
+            context.request_repaint();
+            return;
+        }
         let resumable = !checking && snapshot.is_some();
         let control = Arc::new(VideoControl::new());
         let worker_control = Arc::clone(&control);
@@ -1488,6 +1506,16 @@ impl Studio {
                         };
                     }
                     VideoEvent::Finished(result) => {
+                        self.queue.success = self.queue.checked() && result.is_ok();
+                        if let Some(path) = active
+                            .control
+                            .recovered
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            self.queue.recoveries.push(path);
+                        }
                         self.video_status = match result {
                             Ok(path) => format!("Saved video: {}", path.display()),
                             Err(error) if active.control.checkpoint_ready.load(Ordering::Acquire) && error == "Export cancelled." => {
@@ -1750,7 +1778,7 @@ impl Studio {
             .on_hover_text("Keep rendered PNG frames beside the MP4 so you can pause and resume. Long clips can use substantial disk space.");
         self.inspection_buttons(ui);
         self.queue_controls(ui);
-        if self.active_video.is_none() && self.checked.is_none() {
+        if self.active_video.is_none() && self.checked.is_none() && !self.queue.tools_busy() {
             if ui.button("Resume original export…").on_hover_text("Choose resume.mandelbrot in the saved .mp4.frames folder. The current edit stays open.").clicked(){
                 self.resume_original(ui.ctx());
             }
@@ -2133,7 +2161,7 @@ impl Studio {
         });
         if self.coordinate_dirty {
             ui.label(
-                RichText::new("Unapplied edits")
+                RichText::new(if self.coordinate_conflict {"Draft from a different or recovered view · Apply to move here, or Use current to discard."}else{"Unapplied edits · current view"})
                     .size(11.0)
                     .color(self.appearance.theme.accent()),
             );
@@ -2322,6 +2350,19 @@ impl Studio {
         {
             self.needs_render = true;
         }
+        if !self.preview_info.is_empty() {
+            ui.collapsing("Preview diagnostics", |ui| {
+                ui.small(&self.preview_info);
+                if let Some(frame) = &self.displayed {
+                    ui.small(format!(
+                        "Displayed {} × {}{}",
+                        frame.size[0],
+                        frame.size[1],
+                        if frame.preview { " · refining" } else { "" }
+                    ));
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Antialiasing");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2410,12 +2451,24 @@ impl Studio {
             self.samples
         };
         let side = ui.ctx().input(|i| i.max_texture_side).min(edge);
-        let size = still::preview_size(
-            width,
-            height,
+        let blend = self.timeline.preview
+            && self
+                .video_options
+                .blend_weight(self.video_timing().frame(self.timeline.position))
+                > 0.;
+        let size = still::preview_size(width, height, side, samples, blend);
+        self.preview_info = still::diagnostics(
+            [width, height],
+            size,
             side,
             samples,
-            self.timeline.preview && self.video_options.blend_frames > 0,
+            blend,
+            moving,
+            if self.timeline.preview {
+                self.video_options.width as f32 / self.video_options.height as f32
+            } else {
+                rect.width() / rect.height().max(1.)
+            },
         );
         if !moving {
             self.detail_size = size;
@@ -2521,6 +2574,7 @@ impl Studio {
         if self.prompt.is_some() {
             self.show_prompt(&ctx);
         } else {
+            self.show_recovery(&ctx);
             self.show_mapping(&ctx);
             self.show_check(&ctx);
             self.show_inspector(&ctx);
@@ -2559,6 +2613,7 @@ impl Studio {
 impl Drop for Studio {
     fn drop(&mut self) {
         self.project_files.flush();
+        self.queue.shutdown();
         self.gallery.stop();
         self.still.cancel();
         if let Some(worker) = self.png_worker.take() {
@@ -3007,6 +3062,7 @@ mod tests {
         let video = studio.video_request(studio.formula.active().unwrap());
         let (view, formula) = video.geometry_at(at);
         let expected = RenderRequest {
+            camera_aspect: Some(video.options.width as f64 / video.options.height as f64),
             generation,
             view,
             formula,

@@ -81,6 +81,8 @@ impl View {
 
 #[derive(Clone)]
 pub struct RenderRequest {
+    /// Keep the camera independent of rounded timeline preview dimensions.
+    pub camera_aspect: Option<f64>,
     pub generation: u64,
     pub view: View,
     pub formula: Option<Formula>,
@@ -94,6 +96,11 @@ pub struct RenderRequest {
 pub const PRECISION_ERROR: &str = "Adjacent pixels overlap at this centre. Reduce zoom or use a camera-relative expression such as (c - 999999).";
 
 impl RenderRequest {
+    pub fn x_scale(&self) -> f64 {
+        self.camera_aspect.map_or(1., |aspect| {
+            aspect * self.height as f64 / self.width.max(1) as f64
+        })
+    }
     fn needs_relative(&self) -> bool {
         let extent = self.view.re.to_f64().abs().max(self.view.im.to_f64().abs());
         self.formula.is_some()
@@ -310,6 +317,7 @@ fn cpu_rows(
     let height = request.height.max(1);
     let samples = request.samples.max(1);
     let per_pixel = samples * samples;
+    let x_scale = request.x_scale();
     let mut values = vec![-1.0_f32; width * rows.len() * per_pixel];
     let span = request.view.span();
     let deep = request.formula.is_none() && request.view.zoom >= 9.0;
@@ -356,7 +364,7 @@ fn cpu_rows(
                         let px = x as f64 + (sx as f64 + 0.5) / samples as f64;
                         let py = (rows.start + y) as f64 + (sy as f64 + 0.5) / samples as f64;
                         let dc = Complex {
-                            re: (px - width as f64 * 0.5) / height as f64 * span,
+                            re: (px - width as f64 * 0.5) / height as f64 * span * x_scale,
                             im: (height as f64 * 0.5 - py) / height as f64 * span,
                         };
                         row[x * per_pixel + sy * samples + sx] = match (formula, orbit) {
@@ -545,6 +553,7 @@ mod tests {
     #[test]
     fn cancelled_render_does_not_publish() {
         let request = RenderRequest {
+            camera_aspect: None,
             generation: 1,
             view: View::default(),
             formula: None,
@@ -559,6 +568,7 @@ mod tests {
     #[test]
     fn upstream_deep_sample_produces_non_uniform_detail() {
         let request = RenderRequest {
+            camera_aspect: None,
             generation: 1,
             view: crate::app::deep_preset(),
             formula: None,
@@ -643,6 +653,7 @@ mod tests {
     fn deep_strips_share_one_reference_and_respect_cancellation() {
         let generation = AtomicU64::new(1);
         let req = RenderRequest {
+            camera_aspect: None,
             width: 12,
             height: 15,
             samples: 1,

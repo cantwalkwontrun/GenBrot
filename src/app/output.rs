@@ -443,6 +443,30 @@ impl Loupe {
     }
 }
 
+// Reduce with logical OR so isolated differences remain visible even in an 8K frame.
+fn difference_mask(
+    a: &colour_worker::Frame,
+    b: &colour_worker::Frame,
+    [w, h]: [usize; 2],
+) -> egui::ColorImage {
+    let [width, height] = a.size;
+    let mut mask = vec![Color32::TRANSPARENT; w * h];
+    for (i, (x, y)) in a
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0)
+        .enumerate()
+    {
+        if x != y {
+            mask[(i / width * h / height) * w + (i % width * w / width)] =
+                Color32::from_rgb(255, 44, 145);
+        }
+    }
+    egui::ColorImage::new([w, h], mask)
+}
+
 type Pending = (Arc<VideoControl>, mpsc::Receiver<Result<Study, String>>);
 #[derive(Default)]
 pub(super) struct Inspector {
@@ -452,6 +476,8 @@ pub(super) struct Inspector {
     textures: Vec<TextureHandle>,
     loupes: Vec<Loupe>,
     show_loupe: bool,
+    show_diff: bool,
+    diff: Option<TextureHandle>,
     error: String,
     centre: egui::Pos2,
     zoom: f32,
@@ -583,6 +609,12 @@ impl Studio {
                 ui.label(&study.info);
                 if let Some(delta) = study.difference {
                     ui.label(format!("{delta:.3}% of output pixels differ in colour"));
+                    ui.checkbox(&mut inspect.show_diff,"Highlight differences in pink").on_hover_text("Marks every differing pixel on both previews. The loupe and saved files keep the original colours.");
+                    if inspect.show_diff && inspect.diff.is_none(){
+                        let size=inspect.textures[0].resolution();
+                        let mask=difference_mask(&study.images[0].frame,&study.images[1].frame,size);
+                        inspect.diff=Some(ctx.load_texture("CPU GPU differences",mask,TextureOptions::NEAREST));
+                    }
                 } else if study.compare_processors {
                     ui.colored_label(
                         Color32::YELLOW,
@@ -639,6 +671,9 @@ impl Studio {
                         // pointer positions using only the actual image rectangle.
                         let (rect,response)=ui.allocate_exact_size(size*factor,egui::Sense::click());
                         ui.painter().image(texture.id(),rect,uv,Color32::WHITE);
+                        if inspect.show_diff && let Some(mask)=&inspect.diff {
+                            ui.painter().image(mask.id(),rect,uv,Color32::WHITE);
+                        }
                         areas.push(rect);
                         let project=egui::emath::RectTransform::from_to(rect,uv);
                         if let Some(point)=response.hover_pos().filter(|p|rect.contains(*p)) {
@@ -690,6 +725,25 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaled_overlay_keeps_single_pixel_differences() {
+        let frame = || colour_worker::Frame {
+            generation: 0,
+            preview: false,
+            time: None,
+            size: [8, 8],
+            colours: ColourSettings::default(),
+            first_colours: None,
+            rgba: vec![0; 256],
+        };
+        let a = frame();
+        let mut b = frame();
+        b.rgba[252] = 1;
+        let mask = difference_mask(&a, &b, [2, 2]);
+        assert_eq!(&mask.pixels()[..3], &[Color32::TRANSPARENT; 3]);
+        assert_ne!(mask.pixels()[3], Color32::TRANSPARENT);
+        assert_eq!(a.rgba[252], 0);
+    }
     #[test]
     fn loupe_samples_actual_frame_pixels_at_all_four_edges() {
         let frame = colour_worker::Frame {

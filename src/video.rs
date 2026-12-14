@@ -2,6 +2,8 @@
 //! FFmpeg encodes them; no shell is involved and existing output is protected.
 
 mod checkpoint;
+mod publication;
+pub use publication::save_recovered;
 mod loops;
 pub use loops::blend;
 mod preflight;
@@ -272,6 +274,7 @@ impl VideoRequest {
             .draft_content
             .unwrap_or([self.options.width, self.options.height]);
         RenderRequest {
+            camera_aspect: None,
             generation: 1,
             view,
             formula,
@@ -387,6 +390,7 @@ pub fn colour_at(colours: &ColourSettings, speed: f32, seconds: f64) -> ColourSe
 pub struct VideoControl {
     cancelled: AtomicBool,
     pub checkpoint_ready: AtomicBool,
+    pub recovered: Mutex<Option<PathBuf>>,
     pub generation: AtomicU64,
     finished: Mutex<bool>,
     wake: Condvar,
@@ -397,6 +401,7 @@ impl VideoControl {
         Self {
             cancelled: AtomicBool::new(false),
             checkpoint_ready: AtomicBool::new(false),
+            recovered: Mutex::new(None),
             generation: AtomicU64::new(1),
             finished: Mutex::new(false),
             wake: Condvar::new(),
@@ -431,6 +436,7 @@ pub fn validate_render(request: &VideoRequest) -> Result<(), String> {
 
 fn validate_output_name(output: &str) -> Result<(), String> {
     let path = Path::new(output.trim());
+    publication::validate_name(path)?;
     if path.file_stem().is_none()
         || !path
             .extension()
@@ -453,6 +459,12 @@ pub(crate) fn validate(request: &VideoRequest) -> Result<(), String> {
         return Err("The output file already exists. Choose a new filename.".into());
     }
     Ok(())
+}
+
+pub fn scan_frames(request: &VideoRequest, control: &VideoControl) -> Result<String, String> {
+    validate_render(request)?;
+    validate_output_name(&request.options.output)?;
+    checkpoint::Checkpoints::scan(request, control)
 }
 
 pub fn format_duration(value: Duration) -> String {
@@ -855,10 +867,7 @@ where
     }
     rendering_result?;
     check_mp4_header(&temporary)?;
-    temporary
-        .persist_noclobber(&output)
-        .map_err(|error| format!("Cannot publish the finished MP4: {}", error.error))?;
-    Ok(output)
+    publication::publish(temporary, output, &control)
 }
 
 #[cfg(test)]
@@ -1210,5 +1219,81 @@ mod tests {
         assert!(rows > 0 && rows * 7680 * 8 * 8 * 4 <= fractal::STRIP_BYTES);
         request.options.samples = 9;
         assert!(validate(&request).is_err());
+    }
+
+    #[test]
+    fn equal_keys_use_the_same_field_in_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = draft_request(dir.path(), 64, 64);
+        q.options.fps = 11;
+        q.options.colour_speed = 0.;
+        let mut f = crate::formula::JULIA.settings();
+        f.seed = "a".into();
+        f.recurrence = "z".into();
+        f.escape_radius = 0.3;
+        let p = f.compile().unwrap();
+        q.formula = Some(f.snapshot(&p));
+        for pos in [Position::START, Position::END] {
+            q.tracks.set_key("a", pos, 0.3).unwrap();
+        }
+        assert!(q.cache_geometry());
+        let c = VideoControl::new();
+        let first = q.pixels(Position::START, &c).unwrap().0;
+        q.options.draft_content = Some([64, 64]);
+        assert!(!q.cache_geometry());
+        for i in 0..11 {
+            let position = q.timing().position(i);
+            assert_eq!(q.geometry_at(position).1.unwrap().parameter(0), Some(0.3));
+            let mut bytes = Vec::new();
+            q.write_frame(position, &c, &mut bytes).unwrap();
+            assert_eq!(bytes, first);
+        }
+    }
+
+    #[test]
+    fn inspect_checkpoints_counts_slots_and_rejects_stale_renderers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = draft_request(dir.path(), 64, 64);
+        request.options.fps = 3;
+        request.options.checkpoints = true;
+        let c = VideoControl::new();
+        assert!(scan_frames(&request, &c).unwrap().contains("3 missing"));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        let store = checkpoint::Checkpoints::open(&request).unwrap();
+        store.write(0, &vec![0; 64 * 64 * 4]).unwrap();
+        drop(store);
+        let folder = PathBuf::from(format!("{}.frames", request.options.output));
+        std::fs::write(folder.join("frame-00001.png"), b"corrupt").unwrap();
+        let summary = scan_frames(&request, &c).unwrap();
+        assert!(
+            summary.contains("1 verified · 1 missing · 1 corrupt · 2 of 3"),
+            "{summary}"
+        );
+        let file = folder.join("settings.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        data["renderer_revision"] = 3.into();
+        std::fs::write(file, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(scan_frames(&request, &c).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn publish_conflict_recovers_a_real_clip_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = draft_request(dir.path(), 64, 64);
+        let target = PathBuf::from(&req.options.output);
+        let control = Arc::new(VideoControl::new());
+        let error = export(&req, None, control.clone(), |_| {
+            std::fs::write(&target, b"other").unwrap()
+        })
+        .unwrap_err();
+        let kept = control.recovered.lock().unwrap().clone().unwrap();
+        assert!(error.contains(&kept.display().to_string()));
+        assert!(save_recovered(&kept, &target).is_err());
+        assert_eq!(std::fs::read(target).unwrap(), b"other");
+        let fresh = dir.path().join("recovered.mp4");
+        save_recovered(&kept, &fresh).unwrap();
+        assert_eq!(std::fs::read(kept).unwrap(), std::fs::read(fresh).unwrap());
     }
 }

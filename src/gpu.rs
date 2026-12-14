@@ -248,7 +248,12 @@ fn dispatch(
             return Ok(None);
         }
         let count = (total - first).min(capacity);
-        config.chunk = [first, count, rows.start as u32, 0];
+        config.chunk = [
+            first,
+            count,
+            rows.start as u32,
+            (request.x_scale() as f32).to_bits(),
+        ];
         gpu.queue
             .write_buffer(&uniform, 0, bytemuck::bytes_of(&config));
         let mut commands = gpu.device.create_command_encoder(&Default::default());

@@ -17,6 +17,18 @@ use formula::JULIA;
 use fractal::{Backend, ColourSettings, RenderRequest, View};
 use std::sync::atomic::AtomicU64;
 
+fn encode_png(output: impl std::io::Write, bytes: &[u8], w: u32, h: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut buffer = std::io::BufWriter::new(output);
+    let mut encoder = png::Encoder::new(&mut buffer, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(bytes)?;
+    writer.finish()?;
+    buffer.flush()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -36,6 +48,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let path = args
             .get(2)
             .ok_or("usage: --render-sample OUTPUT.png [deep|julia] [iterations] [width] [gpu]")?;
+        let path = std::path::Path::new(path);
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+            || path.try_exists()?
+        {
+            return Err("Choose a new .png filename for the sample.".into());
+        }
         let deep = args.get(3).is_some_and(|arg| arg.starts_with("deep"));
         let julia = args.get(3).is_some_and(|arg| arg == "julia");
         let view = if deep {
@@ -60,11 +80,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let iterations = args
             .get(4)
-            .and_then(|arg| arg.parse().ok())
+            .map(|arg| arg.parse::<u32>())
+            .transpose()
+            .map_err(|_| "Invalid iteration count")?
             .unwrap_or(if deep { 30_000 } else { 512 });
         let width = args
             .get(5)
-            .and_then(|arg| arg.parse::<usize>().ok())
+            .map(|arg| arg.parse::<usize>())
+            .transpose()
+            .map_err(|_| "Invalid sample width")?
             .unwrap_or(if deep { 320 } else { 1100 });
         if !(1..=7680).contains(&width) || !(1..=500_000).contains(&iterations) {
             return Err("Sample width must be 1–7680 and iterations must be 1–500000.".into());
@@ -75,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (width * 7 / 11).max(1)
         };
         let request = RenderRequest {
+            camera_aspect: None,
             generation: 1,
             view,
             formula: if julia {
@@ -97,13 +122,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let image = fractal::render_on(backend, &request, &AtomicU64::new(1), false)
             .ok_or("render cancelled")?;
         let rgba = fractal::colourise(&image, &ColourSettings::default());
-        image::save_buffer(
-            path,
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        encode_png(
+            file.as_file_mut(),
             &rgba,
             image.width as u32,
             image.height as u32,
-            image::ColorType::Rgba8,
         )?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path)?;
         eprintln!(
             "Rendered {}x{} in {:.2?} · {}",
             image.width, image.height, image.elapsed, image.renderer
@@ -205,17 +236,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let cancel = args[1] == "--export-cancel-test";
         let cancel_control = std::sync::Arc::clone(&control);
+        let mut issued = false;
         let result = video::export(&request, None, control, |progress| {
             eprintln!(
                 "Frame {}/{} · {} · {} frames reused",
                 progress.completed, progress.total, progress.renderer, progress.reused
             );
             if cancel && progress.completed >= 1 {
+                issued = true;
                 cancel_control.cancel();
             }
         });
         if cancel {
-            if result.is_err() && !std::path::Path::new(&request.options.output).exists() {
+            if !issued
+                || !cancel_control.is_cancelled()
+                || !matches!(result.as_deref(),Err(e) if e=="Export cancelled.")
+            {
+                result?;
+                return Err("No cancellation was observed".into());
+            }
+            if !std::path::Path::new(&request.options.output).try_exists()? {
                 eprintln!("Cancellation stopped the export without creating the output.");
                 return Ok(());
             }
@@ -278,6 +318,7 @@ fn compare_renderers() -> Result<(), Box<dyn std::error::Error>> {
             (320, 180, 192)
         };
         let request = RenderRequest {
+            camera_aspect: None,
             generation: 1,
             view: View::default(),
             formula,
@@ -316,4 +357,18 @@ fn compare_renderers() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn quick_png_reports_buffered_write_failure() {
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    assert!(encode_png(Full, &[0; 64 * 64 * 4], 64, 64).is_err());
 }

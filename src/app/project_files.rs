@@ -72,6 +72,7 @@ impl ProjectFiles {
             return true;
         };
         let mut content = snapshot.clone();
+        content.inactive.clone_from(&saved.inactive);
         content.timeline_open = saved.timeline_open;
         content.timeline_preview = saved.timeline_preview;
         content.playhead = saved.playhead;

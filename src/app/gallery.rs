@@ -177,6 +177,7 @@ impl Gallery {
                         let mut formula = choice.scene.formula.clone();
                         let program = formula.compile()?;
                         let job = RenderRequest {
+                            camera_aspect: None,
                             generation,
                             view: choice.scene.view.clone(),
                             formula: Some(formula.snapshot(&program)),

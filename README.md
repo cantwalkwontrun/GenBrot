@@ -2,6 +2,13 @@
 
 An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](https://github.com/Divetoxx/Mandelbrot/releases/tag/v6.1.0). It draws a quick preview while you move and then refines the image in the background. The generated image is a mathematical escape-time visualization; pixels that have not escaped by the selected iteration limit are shown dark, not proven to be members of the set.
 
+## New in 0.5.0
+
+- **Detail → Preview diagnostics** shows the requested resolution, render target, actual frame, sampling and limiting factor. Hover over the pixel dimensions under the canvas for a quick summary. Ping-pong avoids allocating a second frame for an inactive blend. Very thin View PNGs may use a slightly shorter long side to preserve framing.
+- **Inspect → Compare CPU / GPU → Highlight differences in pink** marks differing pixels on both previews. A single mismatch can light a whole overview pixel. Check the 1:1 loupe to see the original colours. GPU fallback leaves the overlay unavailable.
+- **Timeline** shows evaluated slider values beside the track names. Hover for the full value and source frame. Highlighted keys on one track share a frame after retiming. Move them apart or increase the frame rate. Repeated and reverse passes share source frames.
+- **Project \*** marks unsaved edits. **Recover autosave** lists the most recent files first with UTC timestamps and approximate, low-iteration scene thumbnails. A missing preview can mean an unfinished formula. **Recover copy** leaves the original alone. **Browse recovery files** still opens the native picker.
+
 ## Run
 
 On x64 Windows, download the ZIP from the [latest release](https://github.com/cantwalkwontrun/GenBrot/releases/latest), extract it and open `GenBrot.exe`. Video export requires FFmpeg. You can explore fractals and save PNGs without it.
@@ -114,7 +121,7 @@ With a custom formula active, export uses the formula and keyframes at the momen
 
 - **Draft MP4** targets 854 × 480, up to 15 FPS and one sample per pixel. For very wide or tall clips, **Fit draft with black bars** keeps the full view within that size by padding the shorter edge to at least 64 pixels. Clear this option for a larger draft without bars. The check before export shows the output and image dimensions. The first draft uses a separate filename ending in `-draft.mp4`. The full-resolution export keeps its own settings.
 - **Estimate time** measures up to three frames at the selected settings. Adding FFmpeg encoding and writing checkpoints increases the total time.
-- Enable **Save frame checkpoints** before starting a resumable export. **Pause export** keeps the completed lossless frames in a `.mp4.frames` folder beside the output. New checkpointed exports include `resume.mandelbrot` with the original camera, formula, animation and export settings. Choose **Resume original export** and open that file to continue while keeping your current edits open. Version 0.4.2 checks the renderer revision and a CRC32 covering the render settings, source frame number and decoded pixels. Missing, damaged or swapped frames are recalculated. Renderer and checkpoint revisions changed in 0.4.2. Existing frames from 0.4.1 and earlier stay on disk and require a fresh render under a new output name in 0.4.2. Select **Fresh render under new name** to keep the previous files and start again using the captured settings. Save edited projects outside the frames folder. **Save As** protects the resume file and export metadata. Checkpoints stay on disk after export and can take considerable space.
+- Enable **Save frame checkpoints** before starting a resumable export. **Pause export** keeps the completed lossless frames in a `.mp4.frames` folder beside the output. New checkpointed exports include `resume.mandelbrot` with the original camera, formula, animation and export settings. Choose **Resume original export** and open that file to continue while keeping your current edits open. Version 0.5.0 checks the renderer revision and a CRC32 covering the render settings, source frame number and decoded pixels. Missing, damaged or swapped frames are recalculated. Renderer revision 4 changes frame calculations. Existing 0.4.2 and earlier checkpoints are preserved. Finish those exports with the version that created them or use a new output name for a fresh render in 0.5.0. Select **Fresh render under new name** to keep the previous files and start again using the captured settings. Save edited projects outside the frames folder. **Save As** protects the resume file and export metadata. Checkpoints stay on disk after export and can take considerable space.
 
 The app supports H.264 via FFmpeg's `libx264` software encoder or `h264_nvenc` NVIDIA encoder. The encoder must be available in the selected FFmpeg build; NVIDIA encoding also requires a working supported driver and GPU. Lower quality numbers mean higher quality, except NVIDIA's value `0` selects its automatic setting. Output uses the widely compatible `yuv420p` format and has no audio.
 
@@ -122,9 +129,15 @@ Exports continue when the window is minimised and stop when the application clos
 
 Preview, video, PNG and inspector jobs share a 1536 MiB sample budget. Large frames use strips of up to 64 MiB of samples. Colour-only animations can reuse a fixed sample field up to 128 MiB. Larger fields are recalculated in strips. Final RGBA pixels, display textures, checkpoint images and FFmpeg need additional memory.
 
+### Checkpoints and recovery
+
+Enable **Save frame checkpoints** and use **Inspect current checkpoints** or **Scan queued checkpoints** while exports are idle. Scans decode the original saved PNGs and check each frame against the manifest and its checksum. Results show verified, missing and damaged frames and how many source frames still need rendering. The scan can be cancelled. Incompatible settings are reported separately. Encoding still runs for every output frame.
+
+If another file takes the output name while a movie is rendering, GenBrot preserves the finished MP4 in the output folder. **Save recovered MP4 as** copies it to a fresh path without another encode. Keep the displayed recovery path if you plan to close the app. The original recovery clip stays on disk.
+
 ### Export queue
 
-Give each output a separate filename. Select **Add to queue** to capture the current scene, camera, animation, encoder and rendering settings. Continue editing, add further snapshots, move a job up or remove it. **Run queue** starts the waiting jobs in order as soon as the current worker becomes idle. Each job checks its destination, space, checkpoints and encoder immediately before starting. A conflict or uncertain disk space prompts for review. See **Queue results** for completions and failures.
+Give each output a separate filename. Select **Add to queue** to capture the current scene, camera, animation, encoder and rendering settings. Continue editing, add further snapshots, move a job up or remove it. **Run queue** starts the waiting jobs in order as soon as the current worker becomes idle. Each job checks its destination, space, checkpoints and encoder immediately before starting. A conflict or uncertain disk space prompts for review. Open **Queue results** for the session summary, timings and outcomes. **Retry in queue** requeues a failed, stopped or skipped snapshot using the current FFmpeg executable. Choose **Run queue** to start a paused queue. Results stay available until cleared or the app closes.
 
 **Pause after current** holds waiting jobs without interrupting the active one. The queue holds up to 64 waiting jobs in memory for this session. Closing the app clears waiting jobs. Use frame checkpoints to resume interrupted exports and save projects to keep settings between sessions.
 
@@ -157,4 +170,8 @@ cargo run --release -- --export-test draft-example.mp4 formula gpu draft
 cargo run --release -- --export-test loop.mp4 zoom gpu repeat blend checkpoints
 ```
 
-The sample commands run without opening a window. The tests compare selected perturbation results at `1e-100` and `1e-180` offsets against independent high-precision per-pixel iteration, check precise coordinate handling and cursor-centred zooming, and verify cancellation. These are useful checks, not exhaustive proof for every deep location.
+Use a new .png filename for each sample. Invalid numeric arguments are rejected. The sample commands run without opening a window. The tests compare selected perturbation results at `1e-100` and `1e-180` offsets against independent high-precision per-pixel iteration, check precise coordinate handling and cursor-centred zooming, and verify cancellation. These are useful checks, not exhaustive proof for every deep location.
+
+## Licence
+
+GenBrot is available under the [MIT License](LICENSE). Copyright © 2026 GenBrot contributors. Bundled fonts and third-party components retain their own licences. The Windows package includes Third-party notices.txt and [Chakra Petch’s SIL Open Font License](assets/fonts/OFL.txt). FFmpeg is installed separately.

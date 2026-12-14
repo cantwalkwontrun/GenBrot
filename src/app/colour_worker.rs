@@ -22,13 +22,12 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub fn save_png(&self, path: &std::path::Path) -> image::ImageResult<()> {
-        image::save_buffer(
-            path,
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
+        crate::encode_png(
+            std::fs::File::create(path)?,
             &self.rgba,
             self.size[0] as u32,
             self.size[1] as u32,
-            image::ColorType::Rgba8,
         )
     }
 }

@@ -202,6 +202,7 @@ fn off_grid_hold_key_uses_export_frame_for_preview_without_moving_the_key() {
         .unwrap();
     let (view, formula) = video.geometry_at(timing.position(1));
     let request = RenderRequest {
+        camera_aspect: Some(video.options.width as f64 / video.options.height as f64),
         generation: rendered.generation,
         view,
         formula,
@@ -757,4 +758,106 @@ fn preview_navigation_is_clean_and_high_resolution_settings_round_trip() {
     assert_eq!(restored.scene.quality, 2.);
     assert_eq!((restored.video.width, restored.video.height), (7680, 4320));
     assert!(restored.timeline_open && restored.timeline_preview);
+}
+#[test]
+fn discard_clears_draft_on_successful_preset_load() {
+    let ctx = egui::Context::default();
+    let mut s = Studio::with_context(&ctx);
+    s.user_presets = vec![s.project_snapshot().scene];
+    s.coordinate_re = "0.31".into();
+    s.coordinate_dirty = true;
+    s.load_user_preset(0);
+    assert!(s.prompt.is_some());
+    s.resolve_prompt(&ctx, Decision::Discard);
+    assert!(!s.coordinate_dirty && !s.coordinate_conflict);
+    assert_ne!(s.coordinate_re, "0.31");
+}
+#[test]
+fn undo_works_on_a_focused_track() {
+    let ctx = egui::Context::default();
+    let mut s = Studio::with_context(&ctx);
+    s.formula.load(Some(JULIA.settings()));
+    s.timeline.open = true;
+    let before = s.project_snapshot();
+    s.timeline
+        .tracks
+        .set_key("a", Position::START, 0.1)
+        .unwrap();
+    s.history.observe(before, &s.project_snapshot(), false);
+    let draw = |s: &mut Studio, events| {
+        headless(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(950., 350.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                s.history_shortcuts(&ctx);
+                s.timeline
+                    .show(ui, s.video_timing(), s.formula.parameters());
+            },
+        )
+    };
+    let out = draw(&mut s, vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.job.text.starts_with("a ") => {
+                Some(egui::pos2(400., t.pos.y + t.galley.rect.center().y))
+            }
+            _ => None,
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        draw(
+            &mut s,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(ctx.egui_wants_keyboard_input() && !ctx.text_edit_focused());
+    let m = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let undo = vec![
+        egui::Event::ModifiersChanged(m),
+        egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        },
+    ];
+    draw(&mut s, undo);
+    assert!(!s.history.can_undo() && s.timeline.tracks.is_empty());
+}
+
+#[test]
+fn undo_preserves_conflict_free_coordinate_draft() {
+    let mut s = Studio::with_context(&egui::Context::default());
+    s.coordinate_re = "0.31".into();
+    s.coordinate_dirty = true;
+    let before = s.project_snapshot();
+    assert!(s.coordinates_resolved());
+    s.iterations += 1;
+    s.history
+        .observe(before.clone(), &s.project_snapshot(), false);
+    s.restore_edit(true);
+    assert!(s.project_snapshot() == before);
+    assert!(s.coordinates_resolved());
 }

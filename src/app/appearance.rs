@@ -374,7 +374,12 @@ impl Studio {
                         ui.label(RichText::new("GenBrot").heading().size(25.).color(accent));
                         ui.add_space(12.);
                     }
-                    ui.menu_button("Project", |ui| {
+                    let dirty = self.coordinate_dirty
+                        || self.project_files.is_dirty(&self.project_snapshot());
+                    ui.menu_button(if dirty { "Project *" } else { "Project" }, |ui| {
+                        if dirty {
+                            ui.small("Unsaved changes");
+                        }
                         ui.set_min_width(230.);
                         self.project_controls(ui);
                     });
@@ -663,6 +668,10 @@ impl Studio {
             ui.allocate_ui(area, |ui| self.canvas(ui));
             ui.horizontal(|ui| {
                 ui.add_space(7.);
+                if let Some(frame) = &self.displayed {
+                    ui.small(format!("{} × {}", frame.size[0], frame.size[1]))
+                        .on_hover_text(&self.preview_info);
+                }
                 let status = if self.formula.can_render() {
                     self.status.as_str()
                 } else {

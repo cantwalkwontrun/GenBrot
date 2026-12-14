@@ -12,7 +12,7 @@ pub(super) struct FormulaEditor {
     program: Result<Arc<Program>, String>,
     generator: FormulaGenerator,
     // Keep removed sliders out of the live program, timeline and saved projects.
-    inactive: std::collections::VecDeque<Parameter>,
+    pub(super) inactive: std::collections::VecDeque<Parameter>,
 }
 
 #[derive(Default)]
@@ -308,4 +308,24 @@ mod tests {
         assert_eq!(editor.parameters()[0].value, 0.);
         assert_eq!(editor.parameters()[0].min, -2.);
     }
+}
+#[cfg(test)]
+#[test]
+fn undo_keeps_temporarily_removed_sliders() {
+    let mut s = super::Studio::with_context(&egui::Context::default());
+    let mut x = crate::formula::JULIA.settings();
+    x.parameters[0].min = -7.;
+    x.parameters[0].value = -0.31;
+    s.formula.load(Some(x));
+    s.formula.settings.recurrence = "z^2+c".into();
+    s.formula.recompile_edit();
+    assert_eq!(s.formula.inactive.len(), 2);
+    let before = s.project_snapshot();
+    s.iterations += 1;
+    s.history.observe(before, &s.project_snapshot(), false);
+    s.restore_edit(true);
+    s.formula.settings.recurrence = crate::formula::JULIA.settings().recurrence;
+    s.formula.recompile_edit();
+    let a = &s.formula.parameters()[0];
+    assert_eq!((a.value, a.min), (-0.31, -7.));
 }

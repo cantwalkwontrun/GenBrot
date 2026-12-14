@@ -1,7 +1,7 @@
 struct Config {
     shape: vec4<u32>, // width, height, samples per axis, iterations
     space: vec4<f32>, // centre real, centre imaginary, vertical span, squared escape radius
-    chunk: vec4<u32>, // local start sample, number of samples, first image row
+    chunk: vec4<u32>, // local start sample, number of samples, first image row, X correction bits
     params: array<vec4<f32>, 64>,
 }
 @group(0) @binding(0) var<uniform> cfg: Config;
@@ -18,13 +18,14 @@ fn cdiv(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 fn cipow(a: vec2<f32>, power: i32) -> vec2<f32> {
     var exponent = u32(abs(power));
     var base = a;
+    // Avoid overflowing a positive intermediate before taking its reciprocal.
+    if (power < 0i) { base = cdiv(vec2<f32>(1.0,0.0), a); }
     var result = vec2<f32>(1.0, 0.0);
     while (exponent != 0u) {
         if ((exponent & 1u) != 0u) { result = cmul(result, base); }
         exponent = exponent >> 1u;
         if (exponent != 0u) { base = cmul(base, base); }
     }
-    if (power < 0i) { return cdiv(vec2<f32>(1.0, 0.0), result); }
     return result;
 }
 fn phase(a: vec2<f32>) -> f32 {
@@ -34,8 +35,13 @@ fn phase(a: vec2<f32>) -> f32 {
 fn cexp(a: vec2<f32>) -> vec2<f32> {
     return exp(a.x) * vec2<f32>(cos(a.y), sin(a.y));
 }
+fn magnitude(a: vec2<f32>) -> f32 {
+    let scale = max(abs(a.x), abs(a.y));
+    if (scale == 0.0) { return 0.0; }
+    return scale * length(a / scale);
+}
 fn clog(a: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(log(length(a)), phase(a));
+    return vec2<f32>(log(magnitude(a)), phase(a));
 }
 fn cpow(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     if (b.y == 0.0) {
@@ -94,6 +100,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let width = f32(cfg.shape.x);
     let height = f32(cfg.shape.y);
     let step = cfg.space.z / height;
-    let c = cfg.space.xy + vec2<f32>(x - width*0.5, height*0.5 - y)*step;
+    let c = cfg.space.xy + vec2<f32>((x - width*0.5)*bitcast<f32>(cfg.chunk.w), height*0.5 - y)*step;
     values[gid.x] = escaped(c);
 }

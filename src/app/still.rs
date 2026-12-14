@@ -60,9 +60,54 @@ pub(super) fn preview_size(
     )
 }
 
+pub(super) fn diagnostics(
+    [w, h]: [f32; 2],
+    (x, y): (usize, usize),
+    side: usize,
+    samples: usize,
+    blend: bool,
+    moving: bool,
+    aspect: f32,
+) -> String {
+    let cap = (384usize << 20) / (4 * samples * samples * if blend { 2 } else { 1 });
+    let reason = if x == side || y == side {
+        if moving {
+            "navigation limit"
+        } else if side < 7680 {
+            "graphics texture limit"
+        } else {
+            "7680 pixel edge limit"
+        }
+    } else if x as f32 + 0.5 < w || y as f32 + 0.5 < h {
+        if cap < 7680 * 4320 {
+            "384 MiB sample budget"
+        } else {
+            "33.18 MP pixel limit"
+        }
+    } else {
+        "requested size"
+    };
+    format!(
+        "Requested {w:.0} × {h:.0}  ·  Target {x} × {y}\n{samples}×{samples} samples  ·  Camera {aspect:.4}∶1  ·  {reason}{}",
+        if blend {
+            "  ·  two frames blended"
+        } else {
+            ""
+        }
+    )
+}
+
 fn dimensions([w, h]: [usize; 2], edge: usize) -> [usize; 2] {
     let longest = w.max(h);
-    [w, h].map(|n| ((n * edge + longest / 2) / longest).max(1))
+    let mut size = [w, h].map(|n| ((n * edge + longest / 2) / longest).max(1));
+    // For very narrow images a single rounded row can lose a large
+    // fraction of the field. Fit whole short-side pixels inside the limit.
+    let short = w.min(h);
+    if short > 0 && short * edge < longest * 64 && edge * short >= longest {
+        let rows = short * edge / longest;
+        size = [w, h].map(|n| (n * rows + short / 2) / short);
+    }
+    size
 }
 
 pub(super) fn inspector_pixels(frame: &colour_worker::Frame, limit: usize) -> egui::ColorImage {
@@ -71,7 +116,10 @@ pub(super) fn inspector_pixels(frame: &colour_worker::Frame, limit: usize) -> eg
         return egui::ColorImage::from_rgba_unmultiplied(frame.size, &frame.rgba);
     }
     // Only the texture is reduced. Save and compare use all original pixels.
-    let [width, height] = dimensions(frame.size, limit.max(1));
+    let longest = w.max(h);
+    let [width, height] = frame
+        .size
+        .map(|n| ((n * limit.max(1) + longest / 2) / longest).max(1));
     let pixels = (0..width * height)
         .map(|i| {
             let x = ((i % width) * 2 + 1) * w / (2 * width);
@@ -307,6 +355,7 @@ impl Studio {
                         return;
                     }
                 }
+                job.request.camera_aspect = (!print).then(|| aspect[0] as f64 / aspect[1] as f64);
                 job.request.width = width;
                 job.request.height = height;
                 job.request.generation = 1;
@@ -405,6 +454,7 @@ mod tests {
             backend,
             fade: None,
             request: RenderRequest {
+                camera_aspect: None,
                 generation: 1,
                 width: 129,
                 height: 523,
@@ -525,5 +575,31 @@ mod tests {
             &progress,
         );
         assert_eq!(result.unwrap_err(), "Cancelled");
+    }
+
+    #[test]
+    fn extreme_aspects_use_the_video_field_and_inactive_blends_do_not_cost_pixels() {
+        assert_eq!(dimensions([7680, 64], 300), [240, 2]);
+        assert_eq!(dimensions([64, 7680], 300), [2, 240]);
+        let mut job = job(Backend::Cpu);
+        job.request.width = 180;
+        job.request.height = 2;
+        job.request.camera_aspect = Some(120.);
+        assert_eq!(job.request.x_scale(), 120. / 90.);
+        let options = VideoOptions {
+            blend_frames: 1,
+            ping_pong: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_size(
+                3840.,
+                2160.,
+                7680,
+                8,
+                options.blend_weight(options.timing().last_frame()) > 0.
+            ),
+            (1672, 941)
+        );
     }
 }

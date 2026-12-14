@@ -2,17 +2,33 @@ use super::*;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 struct Entry {
     request: VideoRequest,
     snapshot: Option<Project>,
     destination: PathBuf,
 }
 
+struct Outcome {
+    text: String,
+    retry: Option<Entry>,
+    success: bool,
+}
+struct Task {
+    handle: std::thread::JoinHandle<String>,
+    control: Arc<VideoControl>,
+    copying: bool,
+}
 #[derive(Default)]
 pub(super) struct Queue {
     waiting: VecDeque<Entry>,
-    history: VecDeque<String>,
-    current: Option<PathBuf>,
+    history: VecDeque<Outcome>,
+    current: Option<Entry>,
+    started: Option<Instant>,
+    pub success: bool,
+    pub recoveries: Vec<PathBuf>,
+    task: Option<Task>,
+    report: String,
     pub destination: Option<PathBuf>,
     pub running: bool,
     message: String,
@@ -33,13 +49,73 @@ impl Queue {
         self.waiting.iter().any(|e| same_path(&e.destination, path))
     }
     pub fn finish(&mut self, status: &str) {
-        if let Some(path) = self.current.take() {
-            self.history
-                .push_front(format!("{} · {status}", path.display()));
-            self.history.truncate(32);
+        if let Some(entry) = self.current.take() {
+            let elapsed = self
+                .started
+                .take()
+                .map_or(0., |t| t.elapsed().as_secs_f32());
+            let success = std::mem::take(&mut self.success);
+            self.history.push_front(Outcome {
+                text: format!(
+                    "{} · {elapsed:.1} s · {status}",
+                    entry.destination.display()
+                ),
+                retry: (!success).then_some(entry),
+                success,
+            });
         }
         if self.waiting.is_empty() {
             self.running = false;
+        }
+    }
+    pub fn handoff(
+        &mut self,
+        request: &VideoRequest,
+        snapshot: &Option<Project>,
+    ) -> Result<(), String> {
+        let path = std::path::absolute(request.options.output.trim()).map_err(|e| e.to_string())?;
+        if self.reserved(&path) {
+            return Err("Output already reserved by the queue.".into());
+        }
+        if let Some(current) = &mut self.current {
+            current.destination = path.clone();
+            current.request = request.clone();
+            current.snapshot = snapshot.clone();
+        }
+        self.destination = Some(path);
+        Ok(())
+    }
+    fn launch(
+        &mut self,
+        ctx: &egui::Context,
+        copying: bool,
+        run: impl FnOnce(&VideoControl) -> String + Send + 'static,
+    ) {
+        let control = Arc::new(VideoControl::new());
+        let stop = control.clone();
+        let ctx = ctx.clone();
+        self.report.clear();
+        self.message.clear();
+        let handle = std::thread::spawn(move || {
+            let result = run(&stop);
+            ctx.request_repaint();
+            result
+        });
+        self.task = Some(Task {
+            control,
+            handle,
+            copying,
+        });
+    }
+    pub fn tools_busy(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|task| !task.handle.is_finished())
+    }
+    pub fn shutdown(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.control.cancel();
+            let _ = task.handle.join();
         }
     }
     pub fn checked(&self) -> bool {
@@ -50,6 +126,11 @@ impl Queue {
 impl Studio {
     pub(super) fn has_exports(&self) -> bool {
         self.still.progress.is_some()
+            || self
+                .queue
+                .task
+                .as_ref()
+                .is_some_and(|t| t.copying && !t.handle.is_finished())
             || self.active_video.is_some()
             || self.queue.pending() > 0
             || self.queue.checked()
@@ -111,13 +192,119 @@ impl Studio {
             return;
         }
         if let Some(entry) = self.queue.waiting.pop_front() {
-            self.queue.current = Some(entry.destination);
+            self.queue.started = Some(Instant::now());
+            self.queue.current = Some(entry.clone());
             self.run_video(ctx, VideoJob::Export, entry.request, entry.snapshot, true);
             if self.active_video.is_none() {
                 ctx.request_repaint();
             }
         } else {
             self.queue.running = false;
+        }
+    }
+
+    fn export_tools(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if let Some(t) = &self.queue.task {
+            if t.handle.is_finished() {
+                let t = self.queue.task.take().unwrap();
+                self.queue.report = t.handle.join().unwrap_or_else(|_| "Worker stopped.".into());
+            } else {
+                ui.spinner();
+                if t.copying {
+                    ui.label("Saving recovered video…");
+                } else if ui.button("Cancel checkpoint scan").clicked() {
+                    t.control.cancel();
+                }
+                ctx.request_repaint_after(Duration::from_millis(120));
+                return;
+            }
+        }
+        if !self.queue.report.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("scan_results")
+                .max_height(156.)
+                .show(ui, |ui| {
+                    ui.small(&self.queue.report);
+                });
+            if ui.button("Dismiss report").clicked() {
+                self.queue.report.clear();
+            }
+        }
+        if self.active_video.is_some() || self.checked.is_some() || self.queue.running {
+            return;
+        }
+        let mut jobs = Vec::new();
+        if self.video_options.checkpoints && ui.button("Inspect current checkpoints").clicked() {
+            if self.coordinate_dirty {
+                self.queue.message = "Apply coordinates first.".into();
+                return;
+            }
+            match self.formula.active() {
+                Ok(formula) => jobs.push(self.video_request(formula)),
+                Err(e) => {
+                    self.queue.message = e.into();
+                    return;
+                }
+            }
+        }
+        if self
+            .queue
+            .waiting
+            .iter()
+            .any(|e| e.request.options.checkpoints)
+            && ui.button("Scan queued checkpoints").clicked()
+        {
+            jobs.extend(
+                self.queue
+                    .waiting
+                    .iter()
+                    .filter(|e| e.request.options.checkpoints)
+                    .map(|e| e.request.clone()),
+            );
+        }
+        if !jobs.is_empty() {
+            self.queue.launch(&ctx, false, move |control| {
+                let mut report = String::new();
+                for job in jobs {
+                    let result = video::scan_frames(&job, control).unwrap_or_else(|e| e);
+                    report.push_str(&format!("{}\n{result}\n", job.options.output));
+                    if control.is_cancelled() {
+                        break;
+                    }
+                }
+                report
+            });
+            return;
+        }
+        let mut source = None;
+        for (i, path) in self.queue.recoveries.iter().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.label(format!("Finished clip · {}", path.display()));
+                if ui.button("Save recovered MP4 as…").clicked() {
+                    source = Some(path.clone());
+                }
+            });
+        }
+        if let Some(source) = source
+            && let Some(mut path) = rfd::FileDialog::new()
+                .add_filter("MP4", &["mp4"])
+                .set_file_name("Recovered.mp4")
+                .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension("mp4");
+            }
+            if self.queue.reserved(&path) {
+                self.queue.message = "Filename already reserved.".into();
+                return;
+            }
+            self.queue.launch(&ctx, true, move |_| {
+                match video::save_recovered(&source, &path) {
+                    Ok(()) => format!("Saved {}. Recovery original retained.", path.display()),
+                    Err(e) => format!("Could not save copy. {e}"),
+                }
+            });
         }
     }
 
@@ -138,18 +325,23 @@ impl Studio {
                     self.queue.running = false;
                 }
             } else if ui
-                .add_enabled(self.queue.pending() > 0, egui::Button::new("Run queue"))
+                .add_enabled(
+                    self.queue.pending() > 0 && !self.queue.tools_busy(),
+                    egui::Button::new("Run queue"),
+                )
                 .clicked()
             {
                 self.queue.running = true;
                 ui.ctx().request_repaint();
             }
         });
+        self.export_tools(ui);
         let q = &mut self.queue;
         if !q.message.is_empty() {
             ui.colored_label(ui.visuals().warn_fg_color, &q.message);
         }
-        if let Some(path) = &q.current {
+        if let Some(entry) = &q.current {
+            let path = &entry.destination;
             ui.add(egui::Label::new(format!("Active · {}", path.display())).truncate())
                 .on_hover_text(path.display().to_string());
         }
@@ -204,8 +396,51 @@ impl Studio {
         }
         if !q.history.is_empty() {
             ui.collapsing("Queue results", |ui| {
-                for message in &q.history {
-                    ui.small(message);
+                let completed = q.history.iter().filter(|o| o.success).count();
+                ui.label(format!(
+                    "Session · {completed} saved · {} failed, stopped or skipped",
+                    q.history.len() - completed
+                ));
+                let mut retry = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("job_results")
+                    .max_height(200.)
+                    .show(ui, |ui| {
+                        for (index, outcome) in q.history.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.small(&outcome.text);
+                                if outcome.retry.is_some() && ui.button("Retry in queue").clicked()
+                                {
+                                    retry = Some(index);
+                                }
+                            });
+                        }
+                    });
+                if let Some(i) = retry {
+                    let entry = q.history[i].retry.as_ref().unwrap();
+                    let dest = &entry.destination;
+                    if q.pending() >= 64
+                        || q.reserved(dest)
+                        || q.destination.as_ref().is_some_and(|p| same_path(p, dest))
+                        || self
+                            .checked
+                            .as_ref()
+                            .is_some_and(|ready| same_path(&ready.report.destination, dest))
+                    {
+                        q.message = "Queue full or filename already reserved.".into();
+                    } else {
+                        let mut entry = q.history[i].retry.take().unwrap();
+                        entry
+                            .request
+                            .options
+                            .ffmpeg
+                            .clone_from(&self.video_options.ffmpeg);
+                        q.waiting.push_back(entry);
+                        q.message.clear();
+                    }
+                }
+                if ui.button("Clear results").clicked() {
+                    q.history.clear();
                 }
             });
         }
@@ -285,8 +520,8 @@ mod tests {
         }
         assert!(conflict);
         assert_eq!(app.queue.history.len(), 3);
-        assert!(app.queue.history[0].contains("three.mp4"));
-        assert!(app.queue.history[2].contains("one.mp4"));
+        assert!(app.queue.history[0].text.contains("three.mp4"));
+        assert!(app.queue.history[2].text.contains("one.mp4"));
         for (file, iterations) in [("one.mp4", 64), ("three.mp4", 128)] {
             assert!(dir.path().join(file).metadata().unwrap().len() > 32);
             let snapshot =
@@ -298,5 +533,45 @@ mod tests {
             std::fs::read(dir.path().join("two.mp4")).unwrap(),
             b"unrelated"
         );
+    }
+
+    #[test]
+    fn resume_honours_waiting_destinations_and_renames_follow_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Studio::with_context(&ctx);
+        app.video_options.output = dir.path().join("paused.mp4").to_string_lossy().into_owned();
+        app.video_options.checkpoints = true;
+        app.enqueue().unwrap();
+        let mut entry = app.queue.waiting[0].clone();
+        let mut project = entry.snapshot.clone().unwrap();
+        let request = project.checkpoint_request().unwrap();
+        app.run_video(&ctx, VideoJob::Export, request, Some(project), true);
+        assert!(app.active_video.is_none());
+        assert!(app.video_status.contains("reserved"));
+        app.queue.current = app.queue.waiting.pop_front();
+        entry.request.options.output = dir
+            .path()
+            .join("renamed.mp4")
+            .to_string_lossy()
+            .into_owned();
+        app.queue.handoff(&entry.request, &entry.snapshot).unwrap();
+        assert!(
+            app.queue
+                .current
+                .as_ref()
+                .unwrap()
+                .destination
+                .ends_with("renamed.mp4")
+        );
+        app.queue.finish("failed");
+        for _ in 1..64 {
+            app.queue.current = Some(entry.clone());
+            app.queue.success = true;
+            app.queue.finish("saved");
+        }
+        assert_eq!(app.queue.history.len(), 64);
+        assert!(app.queue.history[63].text.contains("renamed.mp4"));
+        assert!(app.queue.history[63].retry.is_some());
     }
 }
