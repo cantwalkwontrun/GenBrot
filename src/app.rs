@@ -15,6 +15,7 @@ mod project_files;
 mod queue;
 #[cfg(test)]
 mod regression;
+mod still;
 mod timeline_editor;
 
 use crate::fixed::Fixed;
@@ -137,6 +138,7 @@ pub fn deep_preset_two() -> View {
     upstream_preset(1)
 }
 
+#[derive(Clone)]
 struct RenderJob {
     backend: Backend,
     request: RenderRequest,
@@ -152,7 +154,7 @@ impl RenderJob {
         generation: &AtomicU64,
         preview: bool,
     ) -> Option<(Rendered, Fade)> {
-        let image = fractal::render_on(self.backend, request, generation, preview)?;
+        let mut image = fractal::render_on(self.backend, request, generation, preview)?;
         let fade = if let Some((view, formula, weight)) = &self.fade {
             let first = RenderRequest {
                 view: view.clone(),
@@ -160,6 +162,10 @@ impl RenderJob {
                 ..request.clone()
             };
             let first = fractal::render_on(self.backend, &first, generation, preview)?;
+            image.elapsed += first.elapsed;
+            if first.renderer != image.renderer {
+                image.renderer = format!("{} + {}", image.renderer, first.renderer);
+            }
             Some((Arc::new(first), *weight))
         } else {
             None
@@ -177,6 +183,7 @@ pub struct Studio {
     ornament: Option<TextureHandle>,
     sidebar_tab: usize,
     video_open: bool,
+    pad_drafts: bool,
     fit_target: f64,
     view: View,
     project_files: ProjectFiles,
@@ -199,6 +206,7 @@ pub struct Studio {
     coordinate_im: String,
     coordinate_error: Option<String>,
     coordinate_dirty: bool,
+    coordinate_conflict: bool,
     coordinate_drag_sensitivity: f64,
     library: library::Browser,
     selected_colour_stop: usize,
@@ -220,6 +228,7 @@ pub struct Studio {
     displayed: Option<Arc<colour_worker::Frame>>,
     png_worker: Option<std::thread::JoinHandle<Result<std::path::PathBuf, String>>>,
     png_status: String,
+    still: still::Settings,
     fast_preview: bool,
     video_status: String,
     video_progress: f32,
@@ -330,6 +339,7 @@ impl Studio {
             ornament: None,
             sidebar_tab: 0,
             video_open: false,
+            pad_drafts: true,
             fit_target: 10.0,
             view: View::default(),
             project_files: ProjectFiles::default(),
@@ -340,7 +350,7 @@ impl Studio {
             pan_horizontal: 0.0,
             pan_vertical: 0.0,
             iterations: 600,
-            quality: 0.8,
+            quality: 1.0,
             backend: Backend::Cpu,
             samples: 1,
             colours: ColourSettings::default(),
@@ -352,6 +362,7 @@ impl Studio {
             coordinate_im: String::new(),
             coordinate_error: None,
             coordinate_dirty: false,
+            coordinate_conflict: false,
             coordinate_drag_sensitivity: 0.002,
             library: if cfg!(test) {
                 library::Browser::default()
@@ -380,6 +391,7 @@ impl Studio {
             rendered_timeline_time: None,
             displayed: None,
             png_worker: None,
+            still: still::Settings::default(),
             png_status: String::new(),
             fast_preview: false,
             video_status: String::new(),
@@ -424,11 +436,14 @@ impl Studio {
         self.coordinate_im = Self::coordinate_text(&self.view.im);
         self.coordinate_error = None;
         self.coordinate_dirty = false;
+        self.coordinate_conflict = false;
     }
 
     fn sync_coordinates_if_clean(&mut self) {
         if !self.coordinate_dirty {
             self.sync_coordinates();
+        } else {
+            self.coordinate_conflict = true;
         }
     }
 
@@ -442,7 +457,20 @@ impl Studio {
         }
     }
 
+    fn coordinates_resolved(&mut self) -> bool {
+        if self.coordinate_conflict {
+            let message = "The view changed after a coordinate edit. In Precise coordinates, choose Apply or Use current.";
+            self.coordinate_error = Some(message.into());
+            self.project_files.status = message.into();
+            return false;
+        }
+        true
+    }
+
     fn apply_coordinate_inputs(&mut self) -> bool {
+        if !self.coordinates_resolved() {
+            return false;
+        }
         match self.parse_coordinate_inputs() {
             Ok((re, im)) => {
                 self.view.re = re;
@@ -751,15 +779,13 @@ impl Studio {
             return;
         }
         self.navigation.requested = (!self.timeline.preview).then(|| job.view.clone());
-        if self
-            .sender
-            .send(RenderJob {
-                backend: self.backend,
-                request: job,
-                fade,
-            })
-            .is_ok()
-        {
+        let job = RenderJob {
+            backend: self.backend,
+            request: job,
+            fade,
+        };
+        self.still.source = Some(job.clone());
+        if self.sender.send(job).is_ok() {
             self.rendering = true;
             self.status = "Rendering preview…".into();
         } else {
@@ -864,33 +890,29 @@ impl Studio {
         })
     }
 
-    fn export(&mut self) {
-        let Some(frame) = self.png_frame().cloned() else {
-            return;
-        };
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-        let Some(home) = home else {
-            self.png_status = "Couldn't save PNG. Home folder unavailable.".into();
-            return;
-        };
-        let folder = std::path::PathBuf::from(home)
-            .join("Pictures")
-            .join("GenBrot");
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        self.start_png(frame, folder.join(format!("genbrot-{stamp}.png")));
+    fn start_png(&mut self, frame: Arc<colour_worker::Frame>, path: std::path::PathBuf) {
+        self.write_png(path, move |path| {
+            frame.save_png(path).map_err(|e| e.to_string())
+        });
     }
 
-    fn start_png(&mut self, frame: Arc<colour_worker::Frame>, path: std::path::PathBuf) {
+    fn write_png(
+        &mut self,
+        path: std::path::PathBuf,
+        save: impl FnOnce(&std::path::Path) -> Result<(), String> + Send + 'static,
+    ) {
         let worker = std::thread::Builder::new()
             .name("save-png".into())
             .spawn(move || {
-                if let Some(folder) = path.parent() {
-                    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-                }
-                frame.save_png(&path).map_err(|e| e.to_string())?;
+                let folder = path.parent().ok_or("Invalid PNG destination")?;
+                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+                let file = tempfile::Builder::new()
+                    .suffix(".png")
+                    .tempfile_in(folder)
+                    .map_err(|e| e.to_string())?;
+                save(file.path())?;
+                file.as_file().sync_all().map_err(|e| e.to_string())?;
+                file.persist(&path).map_err(|e| e.to_string())?;
                 Ok(path)
             });
         match worker {
@@ -898,7 +920,10 @@ impl Studio {
                 self.png_worker = Some(handle);
                 self.png_status = "Saving PNG…".into();
             }
-            Err(error) => self.png_status = format!("Couldn't save PNG. {error}"),
+            Err(error) => {
+                self.still.progress = None;
+                self.png_status = format!("Couldn't save PNG. {error}");
+            }
         }
     }
 
@@ -909,8 +934,10 @@ impl Studio {
                 return;
             }
             let result = self.png_worker.take().unwrap().join();
+            self.still.progress = None;
             self.png_status = match result {
                 Ok(Ok(path)) => format!("PNG saved to {}", path.display()),
+                Ok(Err(error)) if error == "Cancelled" => "PNG export cancelled.".into(),
                 Ok(Err(error)) => format!("Couldn't save PNG. {error}"),
                 Err(_) => "Couldn't save PNG. The image worker stopped.".into(),
             };
@@ -1000,7 +1027,7 @@ impl Studio {
                     self.animation_speed = preset.animation_speed;
                     self.selected_colour_stop = 0;
                     self.reset_pan_sliders();
-                    self.sync_coordinates();
+                    self.sync_coordinates_if_clean();
                     self.needs_render = true;
                     self.needs_colour = true;
                     self.preset_error = None;
@@ -1118,6 +1145,7 @@ impl Studio {
             self.coordinate_re = real;
             self.coordinate_im = imaginary;
             self.coordinate_dirty = true;
+            self.coordinate_conflict = true;
         }
         Ok(())
     }
@@ -1163,6 +1191,9 @@ impl Studio {
         // Validate first. Only move the camera once the write has succeeded.
         let mut snapshot = self.project_snapshot();
         if self.coordinate_dirty {
+            if !self.coordinates_resolved() {
+                return false;
+            }
             if let Ok((re, im)) = self.parse_coordinate_inputs() {
                 snapshot.scene.real = re.storage_decimal();
                 snapshot.scene.imaginary = im.storage_decimal();
@@ -1277,7 +1308,7 @@ impl Studio {
         };
         let mut request = self.video_request(formula);
         if job == VideoJob::Draft
-            && let Err(error) = request.make_draft()
+            && let Err(error) = request.make_draft_with_bars(self.pad_drafts)
         {
             self.video_status = error;
             return;
@@ -1607,10 +1638,32 @@ impl Studio {
         }
         self.repeat_controls(ui);
         self.timeline.set_repeats(&self.video_options);
+        ui.label("Resolution");
+        ui.horizontal_wrapped(|ui| {
+            for (name, width, height) in [
+                ("720p", 1280, 720),
+                ("1080p", 1920, 1080),
+                ("4K", 3840, 2160),
+                ("8K", 7680, 4320),
+            ] {
+                let options = &mut self.video_options;
+                if ui
+                    .selectable_label((options.width, options.height) == (width, height), name)
+                    .on_hover_text(format!("{width} × {height}"))
+                    .clicked()
+                {
+                    (options.width, options.height) = (width, height);
+                }
+            }
+        });
         ui.label("Width (pixels)");
-        ui.add(egui::Slider::new(&mut self.video_options.width, 64..=3840).step_by(2.0));
+        ui.add(
+            egui::Slider::new(&mut self.video_options.width, 64..=video::MAX_WIDTH).step_by(2.0),
+        );
         ui.label("Height (pixels)");
-        ui.add(egui::Slider::new(&mut self.video_options.height, 64..=2160).step_by(2.0));
+        ui.add(
+            egui::Slider::new(&mut self.video_options.height, 64..=video::MAX_HEIGHT).step_by(2.0),
+        );
         ui.checkbox(
             &mut self.video_follow_live,
             "Match live iterations and antialiasing",
@@ -1629,24 +1682,8 @@ impl Studio {
             !self.video_follow_live,
             egui::Slider::new(&mut self.video_options.samples, 1..=8),
         );
-        let sample_bytes = self.video_options.width as u64
-            * self.video_options.height as u64
-            * self.video_options.samples as u64
-            * self.video_options.samples as u64
-            * 4;
-        let colour = if sample_bytes > video::MAX_SAMPLE_BYTES {
-            Color32::LIGHT_RED
-        } else {
-            TEXT_DIM
-        };
-        ui.label(
-            RichText::new(format!(
-                "Sample memory: ~{} MiB / 1536 MiB",
-                sample_bytes / (1024 * 1024)
-            ))
-            .size(11.0)
-            .color(colour),
-        );
+        ui.small(format!("Up to 8 × 8 at 8K · {} MiB shared sample budget",fractal::SAMPLE_BYTES >> 20))
+            .on_hover_text("Large frames render in strips. 8 × 8 calculates 64 samples per pixel. Colour buffers and FFmpeg use additional memory.");
         if ui.button("Copy live detail settings").clicked() {
             self.video_options.iterations = self.iterations;
             self.video_options.samples = self.samples;
@@ -1731,11 +1768,15 @@ impl Studio {
             {
                 self.start_video(ui.ctx(), VideoJob::Export);
             }
+            if self.video_options.draft_needs_bars() {
+                ui.checkbox(&mut self.pad_drafts,"Fit draft with black bars")
+                    .on_hover_text("Keeps the full view within 854 × 480. Turn off for a larger draft without bars.");
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(self.formula.can_render(), egui::Button::new("Draft MP4"))
                     .on_hover_text(
-                        "Export the whole clip using fewer pixels, up to 15 FPS, and one sample per pixel.",
+                        "Drafts target 854 × 480, up to 15 FPS and one sample per pixel. Wide or tall drafts use black bars by default.",
                     )
                     .clicked()
                 {
@@ -2083,6 +2124,7 @@ impl Studio {
         );
         ui.horizontal(|ui| {
             if ui.button("Apply").clicked() {
+                self.coordinate_conflict = false;
                 self.apply_coordinate_inputs();
             }
             if ui.button("Use current").clicked() {
@@ -2264,13 +2306,18 @@ impl Studio {
             self.needs_render = true;
         }
         ui.horizontal(|ui| {
-            ui.label("Render size");
+            ui.label("Preview resolution");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!("{:.0}%", self.quality * 100.0)).color(TEXT_DIM));
             });
         });
         if ui
-            .add(egui::Slider::new(&mut self.quality, 0.25..=1.0).show_value(false))
+            .add(
+                egui::Slider::new(&mut self.quality, 0.25..=2.0)
+                    .step_by(0.05)
+                    .show_value(false),
+            )
+            .on_hover_text("100% uses the canvas pixel size. Higher settings render extra detail. Texture and sample limits can reduce the actual size shown below the image.")
             .changed()
         {
             self.needs_render = true;
@@ -2342,24 +2389,33 @@ impl Studio {
         let width = (rect.width() * pixels_per_point * self.quality).max(1.0);
         let height = (rect.height() * pixels_per_point * self.quality).max(1.0);
         let moving = self.timeline.is_moving() || self.navigation.moving();
-        let (max_width, max_height) = if self.navigation.moving() {
-            let edge = if self.formula.enabled {
-                224.0
-            } else if self.view.zoom >= 9.0 {
-                96.0
+        let edge = if self.navigation.moving() {
+            if self.formula.enabled {
+                384
+            } else if self.view.zoom >= 9. {
+                144
             } else {
-                420.0
-            };
-            (edge, edge)
+                960
+            }
         } else if moving {
-            (256.0, 256.0)
+            640
         } else {
-            (1600.0, 1200.0)
+            7680
         };
-        let cap = (max_width / width).min(max_height / height).min(1.0);
-        let size = (
-            (width * cap).round().max(1.0) as usize,
-            (height * cap).round().max(1.0) as usize,
+        let samples = if moving {
+            1
+        } else if self.timeline.preview && !self.video_follow_live {
+            self.video_options.samples
+        } else {
+            self.samples
+        };
+        let side = ui.ctx().input(|i| i.max_texture_side).min(edge);
+        let size = still::preview_size(
+            width,
+            height,
+            side,
+            samples,
+            self.timeline.preview && self.video_options.blend_frames > 0,
         );
         if !moving {
             self.detail_size = size;
@@ -2504,6 +2560,7 @@ impl Drop for Studio {
     fn drop(&mut self) {
         self.project_files.flush();
         self.gallery.stop();
+        self.still.cancel();
         if let Some(worker) = self.png_worker.take() {
             let _ = worker.join();
         }

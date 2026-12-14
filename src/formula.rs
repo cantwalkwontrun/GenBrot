@@ -473,6 +473,8 @@ impl Unary {
             Self::IntegerPower(power) => value.powi(power),
             Self::Abs => value.norm().into(),
             Self::AbsComponents => Complex64::new(value.re.abs(), value.im.abs()),
+            // Match phase() in fractal.wgsl, including negated complex zero.
+            Self::Argument if value == Complex64::ZERO => Complex64::ZERO,
             Self::Argument => value.arg().into(),
             Self::Conjugate => value.conj(),
             Self::Real => value.re.into(),
@@ -913,6 +915,77 @@ impl<'a, 'b> Parser<'a, 'b> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_signed_zero_has_zero_argument() {
+        for x in [0., -0.] {
+            for y in [0., -0.] {
+                let angle = Unary::Argument.apply(Complex64::new(x, y));
+                assert_eq!(angle.re.to_bits(), 0);
+                assert_eq!(angle.im.to_bits(), 0);
+            }
+        }
+        assert_eq!(
+            Unary::Argument.apply(Complex64::new(-1., 0.)).re,
+            std::f64::consts::PI
+        );
+    }
+
+    #[test]
+    #[ignore = "requires hardware compute"]
+    fn signed_zero_escape_matches_on_cpu_and_gpu() {
+        use crate::fractal::{self, RenderRequest, View};
+        let generation = AtomicU64::new(1);
+        for recurrence in ["arg(z)", "arg(-z)", "arg(conj(z))", "arg(-conj(z))"] {
+            let mut settings = QUADRATIC.settings();
+            settings.seed = "0".into();
+            settings.recurrence = recurrence.into();
+            settings.escape_radius = 1.;
+            let program = settings.compile().unwrap();
+            let request = RenderRequest {
+                generation: 1,
+                view: View::default(),
+                formula: Some(settings.snapshot(&program)),
+                width: 8,
+                height: 8,
+                max_iterations: 32,
+                samples: 1,
+            };
+            let cpu = fractal::render(&request, &generation, false).unwrap();
+            let gpu = crate::gpu::render(&request, &generation, false)
+                .unwrap()
+                .unwrap();
+            assert!(cpu.values.iter().all(|x| *x < 0.), "{recurrence}");
+            assert_eq!(cpu.values, gpu.values, "{recurrence}");
+        }
+    }
+
+    #[test]
+    fn mirrored_centre_pixels_on_the_escape_radius_have_the_same_classification() {
+        use crate::fixed::Fixed;
+        use crate::fractal::{self, RenderRequest, View};
+        let mut settings = JULIA.settings();
+        settings.seed = "c".into();
+        settings.recurrence = "z".into();
+        settings.escape_radius = 0.3;
+        let program = settings.compile().unwrap();
+        for x in ["0.3", "-0.3"] {
+            let request = RenderRequest {
+                generation: 1,
+                view: View {
+                    re: Fixed::parse(x).unwrap(),
+                    ..View::default()
+                },
+                formula: Some(settings.snapshot(&program)),
+                width: 3,
+                height: 3,
+                max_iterations: 32,
+                samples: 1,
+            };
+            let frame = fractal::render(&request, &AtomicU64::new(1), false).unwrap();
+            assert_eq!(frame.values[4], -1., "{x}");
+        }
+    }
 
     fn computed_seed(seed: &str) -> Formula {
         let mut settings = JULIA.settings();

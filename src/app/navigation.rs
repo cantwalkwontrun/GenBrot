@@ -248,7 +248,7 @@ mod tests {
         frame(&ctx, &mut studio, vec![wheel(1.)]);
         assert!(studio.view.zoom > 0. && studio.view.zoom < delta);
         assert!(studio.fast_preview);
-        assert!(studio.render_size.0.max(studio.render_size.1) <= 420);
+        assert!((421..=960).contains(&studio.render_size.0.max(studio.render_size.1)));
         let initial = studio.view.clone();
         frame(
             &ctx,

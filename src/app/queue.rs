@@ -49,7 +49,10 @@ impl Queue {
 
 impl Studio {
     pub(super) fn has_exports(&self) -> bool {
-        self.active_video.is_some() || self.queue.pending() > 0 || self.queue.checked()
+        self.still.progress.is_some()
+            || self.active_video.is_some()
+            || self.queue.pending() > 0
+            || self.queue.checked()
     }
 
     fn enqueue(&mut self) -> Result<(), String> {
@@ -65,6 +68,10 @@ impl Studio {
         let destination =
             std::path::absolute(request.options.output.trim()).map_err(|e| e.to_string())?;
         if self.queue.reserved(&destination)
+            || self.checked.as_ref().is_some_and(|checked| {
+                std::path::absolute(checked.request.options.output.trim())
+                    .is_ok_and(|p| same_path(&p, &destination))
+            })
             || self
                 .queue
                 .destination

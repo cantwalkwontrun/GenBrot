@@ -94,7 +94,9 @@ impl TimelineEditor {
 
     fn seek(&mut self, position: Position) {
         self.playback = None;
-        self.output_index = None;
+        if self.position != position {
+            self.output_index = None;
+        }
         self.position = position;
         self.preview = true;
     }
@@ -731,6 +733,8 @@ mod tests {
         assert_eq!(editor.output_frame(timing), 11);
         assert_eq!(editor.preview_position(timing), timing.position(1));
         assert!(!editor.is_moving());
+        assert!(editor.set_key("a", 0.1));
+        assert_eq!(editor.output_frame(timing), 11);
         editor.seek(timing.position(2));
         assert_eq!(editor.output_frame(timing), 2);
     }

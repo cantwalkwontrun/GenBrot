@@ -1,5 +1,7 @@
+mod budget;
 use crate::fixed::Fixed;
 use crate::formula::{Formula, Scratch};
+pub use budget::{SAMPLE_BYTES, STRIP_BYTES};
 use num_complex::Complex64 as Complex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -119,6 +121,7 @@ pub struct Rendered {
     pub height: usize,
     pub samples: usize,
     pub values: Vec<f32>,
+    pub(crate) allocation: Option<budget::Permit<'static>>,
     pub preview: bool,
     pub elapsed: Duration,
     pub renderer: String,
@@ -130,17 +133,59 @@ pub fn render_on(
     current: &AtomicU64,
     preview: bool,
 ) -> Option<Rendered> {
-    if backend == Backend::Gpu {
-        match crate::gpu::render(request, current, preview) {
-            Ok(image) => return image,
-            Err(reason) => {
-                let mut image = render(request, current, preview)?;
-                image.renderer = format!("{} ({reason})", image.renderer);
-                return Some(image);
-            }
+    RowRenderer::new(backend, request, current).render(0..request.height.max(1), preview)
+}
+
+// A request borrows one immutable view. Its reference cannot leak into
+// another frame, animation key, camera or crossfade source.
+pub struct RowRenderer<'a> {
+    backend: Backend,
+    request: &'a RenderRequest,
+    current: &'a AtomicU64,
+    orbit: std::sync::OnceLock<Option<Vec<Complex>>>,
+}
+
+pub fn strip_height(width: usize, samples: usize) -> usize {
+    (STRIP_BYTES / (4 * width.max(1) * samples.max(1).pow(2))).clamp(1, 256)
+}
+
+impl<'a> RowRenderer<'a> {
+    pub fn new(backend: Backend, request: &'a RenderRequest, current: &'a AtomicU64) -> Self {
+        Self {
+            backend,
+            request,
+            current,
+            orbit: std::sync::OnceLock::new(),
         }
     }
-    render(request, current, preview)
+
+    pub fn render(&self, rows: std::ops::Range<usize>, preview: bool) -> Option<Rendered> {
+        let request = self.request;
+        if rows.is_empty() || rows.end > request.height.max(1) {
+            return None;
+        }
+        let bytes = rows
+            .len()
+            .checked_mul(request.width.max(1))?
+            .checked_mul(request.samples.max(1).checked_pow(2)?)?
+            .checked_mul(4)?;
+        let permit = budget::acquire(bytes, self.current, request.generation)?;
+        let cpu = || cpu_rows(request, self.current, preview, rows.clone(), &self.orbit);
+        let mut image = if self.backend == Backend::Gpu {
+            match crate::gpu::render_rows(request, self.current, preview, rows.clone()) {
+                Ok(image) => image?,
+                Err(reason) => {
+                    let mut image = cpu()?;
+                    image.renderer = format!("{} ({reason})", image.renderer);
+                    image
+                }
+            }
+        } else {
+            cpu()?
+        };
+        image.allocation = Some(permit);
+        Some(image)
+    }
 }
 
 fn reference_orbit(
@@ -245,7 +290,18 @@ fn perturb(dc: Complex, orbit: &[Complex], max: u32, generation: u64, current: &
     -1.0
 }
 
+#[cfg(test)]
 pub fn render(request: &RenderRequest, current: &AtomicU64, preview: bool) -> Option<Rendered> {
+    render_on(Backend::Cpu, request, current, preview)
+}
+
+fn cpu_rows(
+    request: &RenderRequest,
+    current: &AtomicU64,
+    preview: bool,
+    rows: std::ops::Range<usize>,
+    cache: &std::sync::OnceLock<Option<Vec<Complex>>>,
+) -> Option<Rendered> {
     if current.load(Ordering::Relaxed) != request.generation {
         return None;
     }
@@ -254,16 +310,22 @@ pub fn render(request: &RenderRequest, current: &AtomicU64, preview: bool) -> Op
     let height = request.height.max(1);
     let samples = request.samples.max(1);
     let per_pixel = samples * samples;
-    let mut values = vec![-1.0_f32; width * height * per_pixel];
+    let mut values = vec![-1.0_f32; width * rows.len() * per_pixel];
     let span = request.view.span();
     let deep = request.formula.is_none() && request.view.zoom >= 9.0;
     let orbit = if deep {
-        Some(reference_orbit(
-            &request.view,
-            request.max_iterations,
-            request.generation,
-            current,
-        )?)
+        Some(
+            cache
+                .get_or_init(|| {
+                    reference_orbit(
+                        &request.view,
+                        request.max_iterations,
+                        request.generation,
+                        current,
+                    )
+                })
+                .as_deref()?,
+        )
     } else {
         None
     };
@@ -292,12 +354,12 @@ pub fn render(request: &RenderRequest, current: &AtomicU64, preview: bool) -> Op
                 for sy in 0..samples {
                     for sx in 0..samples {
                         let px = x as f64 + (sx as f64 + 0.5) / samples as f64;
-                        let py = y as f64 + (sy as f64 + 0.5) / samples as f64;
+                        let py = (rows.start + y) as f64 + (sy as f64 + 0.5) / samples as f64;
                         let dc = Complex {
                             re: (px - width as f64 * 0.5) / height as f64 * span,
                             im: (height as f64 * 0.5 - py) / height as f64 * span,
                         };
-                        row[x * per_pixel + sy * samples + sx] = match (formula, &orbit) {
+                        row[x * per_pixel + sy * samples + sx] = match (formula, orbit) {
                             (Some(formula), _) => formula.escape(
                                 Complex::new(center_re + dc.re, center_im + dc.im),
                                 request.max_iterations,
@@ -328,9 +390,10 @@ pub fn render(request: &RenderRequest, current: &AtomicU64, preview: bool) -> Op
         return None;
     }
     Some(Rendered {
+        allocation: None,
         generation: request.generation,
         width,
-        height,
+        height: rows.len(),
         samples,
         values,
         preview,
@@ -521,6 +584,7 @@ mod tests {
     #[test]
     fn supersampling_averages_colours_not_iteration_counts() {
         let frame = Rendered {
+            allocation: None,
             generation: 1,
             width: 1,
             height: 1,
@@ -552,6 +616,7 @@ mod tests {
     #[test]
     fn custom_palette_and_interior_colour_reach_the_output() {
         let frame = Rendered {
+            allocation: None,
             generation: 1,
             width: 2,
             height: 1,
@@ -574,8 +639,37 @@ mod tests {
         assert_eq!(&pixels[4..], &[10, 20, 30, 255]);
     }
 
+    #[test]
+    fn deep_strips_share_one_reference_and_respect_cancellation() {
+        let generation = AtomicU64::new(1);
+        let req = RenderRequest {
+            width: 12,
+            height: 15,
+            samples: 1,
+            generation: 1,
+            view: View {
+                zoom: 80.,
+                ..View::default()
+            },
+            formula: None,
+            max_iterations: 200,
+        };
+        let renderer = RowRenderer::new(Backend::Cpu, &req, &generation);
+        let mut parts = renderer.render(0..7, false).unwrap().values;
+        let first = renderer.orbit.get().unwrap().as_ref().unwrap().as_ptr();
+        parts.extend(renderer.render(7..15, false).unwrap().values);
+        assert_eq!(
+            first,
+            renderer.orbit.get().unwrap().as_ref().unwrap().as_ptr()
+        );
+        assert_eq!(parts, render(&req, &generation, false).unwrap().values);
+        generation.store(2, Ordering::Relaxed);
+        assert!(renderer.render(7..15, false).is_none());
+    }
+
     fn frame_for_test() -> Rendered {
         Rendered {
+            allocation: None,
             generation: 1,
             width: 1,
             height: 1,

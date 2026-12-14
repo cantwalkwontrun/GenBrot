@@ -33,7 +33,7 @@ impl UserPreset {
             || !(0.0..=MAX_ZOOM).contains(&self.zoom)
             || !(32..=500_000).contains(&self.iterations)
             || !(1..=8).contains(&self.samples)
-            || !(0.25..=1.0).contains(&self.quality)
+            || !(0.25..=2.0).contains(&self.quality)
             || !(0.0..=1.0).contains(&self.colours.phase)
             || !(0.1..=4.0).contains(&self.colours.density)
             || !(0.0..=2.0).contains(&self.colours.brightness)

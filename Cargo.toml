@@ -1,6 +1,6 @@
 [package]
 name = "genbrot"
-version = "0.3.2"
+version = "0.4.2"
 edition = "2024"
 description = "An interactive, high-precision Mandelbrot explorer"
 
@@ -12,6 +12,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 num-bigint = "0.4.6"
 num-complex = "0.4.6"
 num-traits = "0.2.19"
+png = "0.18.1"
 pollster = "1.0"
 rayon = "1.12.0"
 rfd = "0.15.4"

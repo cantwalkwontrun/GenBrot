@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "genbrot"
-version = "0.3.2"
+version = "0.4.2"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -1252,6 +1252,7 @@ dependencies = [
  "num-bigint",
  "num-complex",
  "num-traits",
+ "png",
  "pollster 1.0.3",
  "rayon",
  "rfd",

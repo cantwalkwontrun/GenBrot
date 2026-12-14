@@ -713,3 +713,48 @@ fn idle_duration_slider_keeps_fractional_frame_grid() {
     assert_eq!(studio.video_options.seconds, saved);
     assert_eq!(studio.video_options.output_frames(), 291);
 }
+
+#[test]
+fn conflicting_coordinates_cannot_move_a_new_scene_during_save() {
+    let ctx = egui::Context::default();
+    let mut studio = Studio::with_context(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved.mandelbrot");
+    studio.project_files.path = Some(path.clone());
+    studio.coordinate_re = "0.3".into();
+    studio.coordinate_dirty = true;
+    studio.preset("Seahorse valley");
+    let camera = studio.view.clone();
+    assert!(!studio.save_project(false));
+    assert!(!path.exists());
+    assert!(!studio.apply_coordinate_inputs());
+    assert_eq!(studio.view.re, camera.re);
+    assert_eq!(studio.coordinate_re, "0.3");
+    studio.sync_coordinates();
+    assert!(studio.save_project(false));
+    assert_eq!(
+        Project::read(&path).unwrap().scene.real,
+        camera.re.storage_decimal()
+    );
+}
+
+#[test]
+fn preview_navigation_is_clean_and_high_resolution_settings_round_trip() {
+    let ctx = egui::Context::default();
+    let mut s = Studio::with_context(&ctx);
+    s.timeline.open = true;
+    s.timeline.preview = true;
+    assert!(!s.project_files.is_dirty(&s.project_snapshot()));
+    s.quality = 2.;
+    s.video_options.width = 7680;
+    s.video_options.height = 4320;
+    let project = s.project_snapshot();
+    assert!(s.project_files.is_dirty(&project));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ultra.mandelbrot");
+    s.project_files.save(path.clone(), &project).unwrap();
+    let restored = Project::read(&path).unwrap();
+    assert_eq!(restored.scene.quality, 2.);
+    assert_eq!((restored.video.width, restored.video.height), (7680, 4320));
+    assert!(restored.timeline_open && restored.timeline_preview);
+}

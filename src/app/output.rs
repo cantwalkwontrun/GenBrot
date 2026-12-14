@@ -36,6 +36,11 @@ impl CheckedJob {
             check.frames,
             options.output_seconds()
         ));
+        if let Some([w, h]) = options.draft_content {
+            ui.small(format!(
+                "Draft image {w} × {h} centred with black bars. Full export is unchanged."
+            ));
+        }
         if options.active_blend() > 0 {
             ui.label(format!("Loop blend · {} frames", options.active_blend()));
         }
@@ -279,24 +284,22 @@ impl Study {
                 return Err("Cancelled".into());
             }
             request.backend = backend;
-            let mut rendered = request.render_frame(pos, control)?;
-            let mut rgba = fractal::colourise(&rendered, &colours);
-            drop(std::mem::take(&mut rendered.values));
+            let start_time = Instant::now();
+            let (mut rgba, mut renderer) = request.pixels(pos, control)?;
             if weight > 0. {
-                let start = crate::timeline::Position::START;
-                let first = request.render_frame(start, control)?;
-                video::blend(
-                    &mut rgba,
-                    &fractal::colourise(&first, &request.frame_colours(start)),
-                    weight,
-                );
-                if !first.renderer.starts_with("GPU") && rendered.renderer.starts_with("GPU") {
-                    rendered.renderer = format!("Mixed · first frame {}", first.renderer);
+                let (first, name) = request.pixels(crate::timeline::Position::START, control)?;
+                video::blend(&mut rgba, &first, weight);
+                if renderer != name {
+                    renderer = format!("Mixed · {renderer} + {name}");
                 }
             }
+            let (width, height) = (
+                request.options.width as usize,
+                request.options.height as usize,
+            );
             if let Some(cpu) = images.first() {
                 let cpu: &Image = cpu;
-                if rendered.renderer.starts_with("GPU") {
+                if renderer.starts_with("GPU") {
                     let count = cpu
                         .frame
                         .rgba
@@ -306,22 +309,23 @@ impl Study {
                         .zip(rgba.as_chunks::<4>().0.iter())
                         .filter(|(a, b)| a != b)
                         .count();
-                    difference =
-                        Some(count as f64 * 100. / (rendered.width * rendered.height) as f64);
+                    difference = Some(count as f64 * 100. / (width * height) as f64);
                 }
             }
             images.push(Image {
                 renderer: format!(
                     "{} requested  ·  {}  ·  {:.2} s",
                     backend.label(),
-                    rendered.renderer,
-                    rendered.elapsed.as_secs_f64()
+                    renderer,
+                    start_time.elapsed().as_secs_f64()
                 ),
                 frame: Arc::new(colour_worker::Frame {
-                    generation: rendered.generation,
+                    generation: control.generation.load(Ordering::Relaxed),
                     time: Some(timing.seconds_at(pos)),
                     preview: false,
-                    size: [rendered.width, rendered.height],
+                    size: [width, height],
+                    colours: colours.clone(),
+                    first_colours: None,
                     rgba,
                 }),
             });
@@ -335,6 +339,110 @@ impl Study {
     }
 }
 
+#[derive(Default)]
+struct Loupe {
+    texture: Option<TextureHandle>,
+    region: [usize; 4],
+}
+
+impl Loupe {
+    fn region([w, h]: [usize; 2], point: egui::Pos2, side: usize) -> [usize; 4] {
+        let (width, height) = (side.min(w), side.min(h));
+        let x = (point.x * w as f32) as usize;
+        let y = (point.y * h as f32) as usize;
+        [
+            x.saturating_sub(width / 2).min(w - width),
+            y.saturating_sub(height / 2).min(h - height),
+            width,
+            height,
+        ]
+    }
+
+    fn crop(
+        frame: &colour_worker::Frame,
+        [left, top, width, height]: [usize; 4],
+    ) -> egui::ColorImage {
+        let mut pixels = Vec::with_capacity(width * height);
+        for y in top..top + height {
+            let start = (y * frame.size[0] + left) * 4;
+            pixels.extend(
+                frame.rgba[start..start + 4 * width]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| Color32::from_rgb(p[0], p[1], p[2])),
+            );
+        }
+        egui::ColorImage::new([width, height], pixels)
+    }
+
+    fn show(
+        &mut self,
+        ui: &egui::Ui,
+        frame: &colour_worker::Frame,
+        point: egui::Pos2,
+        rect: egui::Rect,
+        uv: egui::Rect,
+    ) {
+        let dpi = ui.ctx().pixels_per_point();
+        let side = (((rect.width().min(rect.height()) - 12.) * dpi * 0.55) as usize)
+            .min(360)
+            .min(ui.ctx().input(|i| i.max_texture_side));
+        if side == 0 {
+            return;
+        }
+        let region = Self::region(frame.size, point, side);
+        if region != self.region {
+            let pixels = Self::crop(frame, region);
+            if let Some(tex) = &mut self.texture {
+                tex.set(pixels, TextureOptions::NEAREST);
+            } else {
+                self.texture = Some(ui.ctx().load_texture(
+                    "1:1 loupe",
+                    pixels,
+                    TextureOptions::NEAREST,
+                ));
+            }
+            self.region = region;
+        }
+        let [left, top, w, h] = region;
+        let size = egui::vec2(w as f32, h as f32) / dpi;
+        let project = egui::emath::RectTransform::from_to(uv, rect);
+        let corner = |x: usize, y: usize| {
+            project
+                * egui::pos2(
+                    x as f32 / frame.size[0] as f32,
+                    y as f32 / frame.size[1] as f32,
+                )
+        };
+        let sample = egui::Rect::from_min_max(corner(left, top), corner(left + w, top + h));
+        ui.painter().with_clip_rect(rect).rect_stroke(
+            sample,
+            0,
+            egui::Stroke::new(1., ui.visuals().hyperlink_color),
+            egui::StrokeKind::Outside,
+        );
+        let x = if sample.center().x > rect.center().x {
+            rect.left() + 5.
+        } else {
+            rect.right() - 5. - size.x
+        };
+        let pos = egui::pos2(
+            (x * dpi).round() / dpi,
+            ((rect.top() + 5.) * dpi).round() / dpi,
+        );
+        let target = egui::Rect::from_min_size(pos, size);
+        let painter = ui.painter();
+        painter.rect_filled(target.expand(2.), 1, ui.visuals().hyperlink_color);
+        painter.image(
+            self.texture.as_ref().unwrap().id(),
+            target,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            Color32::WHITE,
+        );
+    }
+}
+
 type Pending = (Arc<VideoControl>, mpsc::Receiver<Result<Study, String>>);
 #[derive(Default)]
 pub(super) struct Inspector {
@@ -342,6 +450,8 @@ pub(super) struct Inspector {
     pending: Option<Pending>,
     study: Option<Study>,
     textures: Vec<TextureHandle>,
+    loupes: Vec<Loupe>,
+    show_loupe: bool,
     error: String,
     centre: egui::Pos2,
     zoom: f32,
@@ -424,10 +534,11 @@ impl Studio {
                     match result {
                         Ok(study) => {
                             for item in &study.images {
-                                let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                                    item.frame.size,
-                                    &item.frame.rgba,
+                                let pixels = still::inspector_pixels(
+                                    &item.frame,
+                                    ctx.input(|i| i.max_texture_side).min(2048),
                                 );
+                                inspect.loupes.push(Loupe::default());
                                 inspect.textures.push(ctx.load_texture(
                                     "inspected",
                                     pixels,
@@ -491,12 +602,18 @@ impl Studio {
                     }
                     ui.small("Click either image to centre both views.");
                 });
+                ui.horizontal_wrapped(|ui|{
+                    ui.checkbox(&mut inspect.show_loupe,"1:1 loupe");
+                    if inspect.show_loupe {ui.small("Hover to sample original pixels. Click to pin the same centre in both views.");}
+                });
                 let half = 0.5 / inspect.zoom;
                 let c = inspect
                     .centre
                     .clamp(egui::pos2(half, half), egui::pos2(1. - half, 1. - half));
                 let uv = egui::Rect::from_center_size(c, Vec2::splat(2. * half));
                 ui.columns(study.images.len(), |cols| {
+                    let mut areas=Vec::new();
+                    let mut hovered=None;
                     for ((ui, item), texture) in
                         cols.iter_mut().zip(&study.images).zip(&inspect.textures)
                     {
@@ -510,25 +627,37 @@ impl Studio {
                         {
                             save = Some(item.frame.clone());
                         }
+                        if texture.resolution() != item.frame.size {
+                            ui.small("Scaled preview · loupe and PNG use original pixels.");
+                        }
                         let size = texture.resolution_vec2();
                         let factor = (ui.available_width() / size.x).min(
                             (ui.clip_rect().bottom() - ui.cursor().top() - 8.).clamp(128., 820.)
                                 / size.y,
                         );
-                        let response = ui.add(
-                            egui::Image::new((texture.id(), size * factor))
-                                .uv(uv)
-                                .sense(egui::Sense::click()),
-                        );
+                        // Columns justify the widget response to full width. Project
+                        // pointer positions using only the actual image rectangle.
+                        let (rect,response)=ui.allocate_exact_size(size*factor,egui::Sense::click());
+                        ui.painter().image(texture.id(),rect,uv,Color32::WHITE);
+                        areas.push(rect);
+                        let project=egui::emath::RectTransform::from_to(rect,uv);
+                        if let Some(point)=response.hover_pos().filter(|p|rect.contains(*p)) {
+                            hovered=Some(project*point);
+                        }
                         if response.clicked()
-                            && let Some(point) = response.interact_pointer_pos()
+                            && let Some(point)=response.interact_pointer_pos().filter(|p|rect.contains(*p))
                         {
-                            inspect.centre =
-                                egui::emath::RectTransform::from_to(response.rect, uv) * point;
-                            if inspect.zoom == 1. {
+                            inspect.centre=project*point;
+                            if !inspect.show_loupe && inspect.zoom == 1. {
                                 inspect.zoom = 2.;
                             }
                             ctx.request_repaint();
+                        }
+                    }
+                    if inspect.show_loupe {
+                        let point=hovered.unwrap_or(inspect.centre);
+                        for (((ui,item),loupe),rect) in cols.iter().zip(&study.images).zip(&mut inspect.loupes).zip(areas){
+                            loupe.show(ui,&item.frame,point,rect,uv);
                         }
                     }
                 });
@@ -561,6 +690,30 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loupe_samples_actual_frame_pixels_at_all_four_edges() {
+        let frame = colour_worker::Frame {
+            generation: 1,
+            preview: false,
+            time: None,
+            size: [7, 4],
+            colours: ColourSettings::default(),
+            first_colours: None,
+            rgba: (0..28).flat_map(|n| [n, 0, 0, 255]).collect(),
+        };
+        for (p, expected) in [((0., 0.), 0), ((1., 0.), 4), ((0., 1.), 7), ((1., 1.), 11)] {
+            let region = Loupe::region(frame.size, egui::pos2(p.0, p.1), 3);
+            let crop = Loupe::crop(&frame, region);
+            assert_eq!(crop.resolution(), [3, 3]);
+            assert_eq!(crop.pixels()[0].r(), expected);
+            assert_eq!(crop.pixels()[8].r(), expected + 16);
+        }
+        assert_eq!(
+            Loupe::region(frame.size, egui::pos2(0.5, 0.5), 256),
+            [0, 0, 7, 4]
+        );
+    }
+
     fn sample() -> VideoRequest {
         let mut studio = Studio::with_context(&egui::Context::default());
         studio.formula.load(Some(JULIA.settings()));
@@ -812,8 +965,10 @@ fn headless_inspector_uploads_the_finished_image_and_exposes_its_controls() {
         s.inspect.study.as_ref().unwrap().images[0].frame.size,
         [80, 64]
     );
+    s.inspect.show_loupe = true;
     let _ = draw(&mut s);
     let output = draw(&mut s);
+    assert!(s.inspect.loupes[0].texture.is_some());
     let labels: Vec<_> = output
         .shapes
         .iter()

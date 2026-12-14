@@ -11,6 +11,8 @@ pub(super) struct FormulaEditor {
     settings: FormulaSettings,
     program: Result<Arc<Program>, String>,
     generator: FormulaGenerator,
+    // Keep removed sliders out of the live program, timeline and saved projects.
+    inactive: std::collections::VecDeque<Parameter>,
 }
 
 #[derive(Default)]
@@ -29,6 +31,7 @@ impl Default for FormulaEditor {
             settings,
             program,
             generator: FormulaGenerator::default(),
+            inactive: Default::default(),
         }
     }
 }
@@ -61,11 +64,39 @@ impl FormulaEditor {
     }
 
     pub fn load(&mut self, settings: Option<FormulaSettings>) {
+        self.inactive.clear();
         self.enabled = settings.is_some();
         if let Some(mut settings) = settings {
             self.program = settings.compile();
             self.settings = settings;
         }
+    }
+
+    fn recompile_edit(&mut self) {
+        let previous = self.settings.parameters.clone();
+        self.program = self.settings.compile();
+        if self.program.is_err() {
+            return;
+        }
+        // compile() keeps surviving parameters in expression order. Restore
+        // only names that returned after a valid intermediate expression.
+        for active in &mut self.settings.parameters {
+            if let Some(index) = self.inactive.iter().position(|p| p.name == active.name) {
+                *active = self.inactive.remove(index).unwrap();
+            }
+        }
+        for removed in previous {
+            if !self
+                .settings
+                .parameters
+                .iter()
+                .any(|p| p.name == removed.name)
+            {
+                self.inactive.push_front(removed);
+            }
+        }
+        // Partial identifiers while typing can generate many temporary names.
+        self.inactive.truncate(64);
     }
 
     pub fn parameters(&self) -> &[Parameter] {
@@ -140,7 +171,7 @@ impl FormulaEditor {
             2,
         );
         if seed_changed || recurrence_changed {
-            self.program = self.settings.compile();
+            self.recompile_edit();
             changes.render = true;
         }
 
@@ -148,7 +179,8 @@ impl FormulaEditor {
             ui.label("c is the pixel coordinate, z is the current value, prev is the previous value, and n is the iteration starting at 0. In Initial z, z and prev are zero.");
             ui.label("Use +  -  *  /  ^ with parentheses. Constants are i, pi and e. Type 0.2*i or complex(0, 0.2) for an imaginary value.");
             ui.label("Call abs, absxy, arg, conj, re, im, sin, cos, exp, log, sqrt or complex(real, imaginary).");
-            ui.label("Other names create real sliders. Use two sliders with complex(a, b) for a complex parameter.");
+            ui.label("At zero, arg returns zero on both processors.");
+            ui.label("Other names create real sliders. Reusing a recently removed name restores its value and range while you edit this formula.");
         });
 
         if let Err(message) = &self.program {
@@ -235,4 +267,45 @@ fn expression_field(
             .desired_width(ui.available_width()),
     )
     .changed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formula::JULIA;
+
+    #[test]
+    fn temporarily_removed_sliders_return_in_expression_order_only_in_this_editor_session() {
+        let mut editor = FormulaEditor::default();
+        editor.load(Some(JULIA.settings()));
+        editor.settings.parameters[0].min = -7.;
+        editor.settings.parameters[0].max = 3.;
+        let original = editor.parameters().to_vec();
+        editor.settings.recurrence = "z^2+c".into();
+        editor.recompile_edit();
+        assert!(editor.parameters().is_empty());
+        assert!(editor.draft().parameters.is_empty());
+        editor.settings.recurrence = "z^2+complex(".into();
+        editor.recompile_edit();
+        assert!(!editor.can_render());
+        editor.settings.recurrence = "z^2+complex(b,a)".into();
+        editor.recompile_edit();
+        assert_eq!(
+            editor.parameters(),
+            [original[1].clone(), original[0].clone()]
+        );
+        editor.settings.parameters[1].value = 2.5;
+        editor.settings.recurrence = "z^2+c".into();
+        editor.recompile_edit();
+        editor.settings.recurrence = JULIA.settings().recurrence;
+        editor.recompile_edit();
+        assert_eq!(editor.parameters()[0].value, 2.5);
+        editor.settings.recurrence = "z^2+c".into();
+        editor.recompile_edit();
+        editor.load(Some(QUADRATIC.settings()));
+        editor.settings.recurrence = "z^2+a".into();
+        editor.recompile_edit();
+        assert_eq!(editor.parameters()[0].value, 0.);
+        assert_eq!(editor.parameters()[0].min, -2.);
+    }
 }

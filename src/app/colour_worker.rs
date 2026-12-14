@@ -17,6 +17,8 @@ pub(super) struct Frame {
     pub preview: bool,
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
+    pub colours: ColourSettings,
+    pub first_colours: Option<ColourSettings>,
 }
 
 impl Frame {
@@ -48,12 +50,15 @@ impl ColourWorker {
                 while let Ok(job) = jobs.recv() {
                     let image = job.image;
                     let mut rgba = fractal::colourise(&image, &job.colours);
-                    if let Some((first, weight, colours)) = job.fade {
+                    let first_colours = job.fade.map(|(first, weight, colours)| {
                         let pixels = fractal::colourise(&first, &colours);
                         crate::video::blend(&mut rgba, &pixels, weight);
-                    }
+                        colours
+                    });
                     let pixels = job.vision.display([image.width, image.height], &rgba);
                     let frame = Frame {
+                        colours: job.colours,
+                        first_colours,
                         time: job.time,
                         generation: image.generation,
                         preview: image.preview,

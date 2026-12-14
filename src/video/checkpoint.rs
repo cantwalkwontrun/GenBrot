@@ -9,6 +9,7 @@ pub(super) struct Checkpoints {
     folder: PathBuf,
     width: u32,
     height: u32,
+    settings_crc: u32,
     _lock: File,
 }
 
@@ -17,8 +18,8 @@ impl Checkpoints {
         let options = &request.options;
         // Match the mathematical input and the frame grid, independently of encoding settings.
         serde_json::to_vec(&serde_json::json!({
-            "frame_format": 2,
-            "renderer_revision": 2,
+            "frame_format": 3,
+            "renderer_revision": 3,
             "backend": request.backend,
             "start": SavedView::from(&request.start),
             "end": SavedView::from(&request.end),
@@ -102,6 +103,7 @@ impl Checkpoints {
             folder,
             width: options.width,
             height: options.height,
+            settings_crc: crc32fast::hash(&manifest),
             _lock: lock,
         })
     }
@@ -127,6 +129,15 @@ impl Checkpoints {
         validate(crate::project::Project::read(&path)?)
     }
 
+    fn digest(&self, index: u32, pixels: &[u8]) -> [u8; 4] {
+        // Only source-frame inputs enter the manifest. Repeats, blending and
+        // encoder changes can still reuse the same verified source pixels.
+        let mut crc = crc32fast::Hasher::new_with_initial(self.settings_crc);
+        crc.update(&index.to_le_bytes());
+        crc.update(pixels);
+        crc.finalize().to_le_bytes()
+    }
+
     fn frame_path(&self, index: u32) -> PathBuf {
         self.folder.join(format!("frame-{index:05}.png"))
     }
@@ -146,12 +157,12 @@ impl Checkpoints {
         }
         let pixels = frame.into_rgba8().into_raw();
         let mut digest = [0u8; 4];
-        std::io::Read::read_exact(
-            &mut File::open(self.frame_path(index).with_extension("crc")).ok()?,
-            &mut digest,
-        )
-        .ok()?;
-        (u32::from_le_bytes(digest) == crc32fast::hash(&pixels)).then_some(pixels)
+        let mut sidecar = File::open(self.frame_path(index).with_extension("crc")).ok()?;
+        if sidecar.metadata().ok()?.len() != digest.len() as u64 {
+            return None;
+        }
+        std::io::Read::read_exact(&mut sidecar, &mut digest).ok()?;
+        (digest == self.digest(index, &pixels)).then_some(pixels)
     }
 
     pub fn write(&self, index: u32, rgba: &[u8]) -> Result<(), String> {
@@ -177,7 +188,7 @@ impl Checkpoints {
             .map_err(|error| error.error.to_string())?;
         crate::project::write_atomic(
             &self.frame_path(index).with_extension("crc"),
-            &crc32fast::hash(rgba).to_le_bytes(),
+            &self.digest(index, rgba),
         )
     }
 }
@@ -195,11 +206,54 @@ mod tests {
         let previous = include_bytes!("legacy-v1.json");
         std::fs::write(&path, previous).unwrap();
         let mut current: serde_json::Value = serde_json::from_slice(previous).unwrap();
-        current["frame_format"] = 2.into();
-        current["renderer_revision"] = 2.into();
+        current["frame_format"] = 3.into();
+        current["renderer_revision"] = 3.into();
         let bytes = serde_json::to_vec(&current).unwrap();
         assert!(Checkpoints::compatible(dir.path(), &bytes).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), previous);
+    }
+
+    #[test]
+    fn a_copied_frame_and_its_checksum_cannot_impersonate_another_slot_or_scene() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = VideoRequest {
+            backend: Backend::Cpu,
+            start: View::default(),
+            end: View::default(),
+            colours: Default::default(),
+            formula: None,
+            tracks: Default::default(),
+            options: VideoOptions {
+                width: 64,
+                height: 64,
+                output: dir.path().join("one.mp4").to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        };
+        let source = Checkpoints::open(&request).unwrap();
+        let pixels = [33, 75, 122, 255].repeat(64 * 64);
+        source.write(0, &pixels).unwrap();
+        request.start.zoom = 0.25;
+        request.options.output = dir.path().join("two.mp4").to_string_lossy().into_owned();
+        let other = Checkpoints::open(&request).unwrap();
+        for ext in ["png", "crc"] {
+            let origin = source.frame_path(0).with_extension(ext);
+            std::fs::copy(&origin, source.frame_path(1).with_extension(ext)).unwrap();
+            std::fs::copy(&origin, other.frame_path(0).with_extension(ext)).unwrap();
+        }
+        assert_eq!(source.read(0), Some(pixels));
+        assert!(source.read(1).is_none());
+        assert!(other.read(0).is_none());
+        let path = other.folder.join("settings.json");
+        drop(other);
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&Checkpoints::manifest(&request).unwrap()).unwrap();
+        old["frame_format"] = 2.into();
+        old["renderer_revision"] = 2.into();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Checkpoints::open(&request).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]

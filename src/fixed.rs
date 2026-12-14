@@ -99,13 +99,26 @@ impl Fixed {
     }
 
     pub fn to_f64(&self) -> f64 {
-        if self.0.is_zero() {
-            return 0.0;
+        // Keep a guard bit and check for any discarded bits below it.
+        // Shifting a negative BigInt first would round towards minus infinity.
+        let magnitude = self.0.magnitude();
+        let shift = magnitude.bits().saturating_sub(53);
+        let mut top = (magnitude >> shift).to_u64().unwrap();
+        if shift > 0
+            && magnitude.bit(shift - 1)
+            && (top & 1 != 0
+                || magnitude
+                    .trailing_zeros()
+                    .is_some_and(|zeros| zeros < shift - 1))
+        {
+            top += 1;
         }
-        let nbits = self.0.bits() as usize;
-        let shift = nbits.saturating_sub(53);
-        let top = (&self.0 >> shift).to_f64().unwrap_or(0.0);
-        top * 2_f64.powi(shift as i32 - FRACTION_BITS as i32)
+        let value = top as f64 * 2_f64.powi(shift as i32 - FRACTION_BITS as i32);
+        if self.0.sign() == Sign::Minus {
+            -value
+        } else {
+            value
+        }
     }
 
     pub fn decimal(&self, places: usize) -> String {
@@ -196,6 +209,25 @@ mod tests {
         for text in ["", ".", "1.2.3", "NaN", "1e9999", "--2", "1e-300"] {
             assert!(Fixed::parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn conversion_rounds_mirrored_coordinates_to_nearest_even() {
+        for s in ["0.3", "1.1", "0.00000001", "1e-180", "999999.3"] {
+            let x = Fixed::parse(s).unwrap().to_f64();
+            assert_eq!(x, s.parse::<f64>().unwrap());
+            assert_eq!(Fixed::parse(&format!("-{s}")).unwrap().to_f64(), -x);
+        }
+        let one = BigInt::from(1u8) << FRACTION_BITS;
+        let half = BigInt::from(1u8) << (FRACTION_BITS - 53);
+        for (offset, ulps) in [(1, 0), (3, 2), (5, 2), (7, 4)] {
+            let n: BigInt = &one + &half * offset;
+            let expected = f64::from_bits(1f64.to_bits() + ulps);
+            assert_eq!(Fixed(n.clone()).to_f64(), expected);
+            assert_eq!(Fixed(-n).to_f64(), -expected);
+        }
+        assert_eq!(Fixed(&one + &half + 1u8).to_f64(), 1. + f64::EPSILON);
+        assert_eq!(Fixed(&one - &half / 2u8).to_f64(), 1.);
     }
 
     #[test]

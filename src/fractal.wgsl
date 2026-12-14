@@ -1,7 +1,7 @@
 struct Config {
     shape: vec4<u32>, // width, height, samples per axis, iterations
     space: vec4<f32>, // centre real, centre imaginary, vertical span, squared escape radius
-    chunk: vec4<u32>, // start sample, number of samples
+    chunk: vec4<u32>, // local start sample, number of samples, first image row
     params: array<vec4<f32>, 64>,
 }
 @group(0) @binding(0) var<uniform> cfg: Config;
@@ -90,7 +90,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel = id / count;
     let sub = id % count;
     let x = f32(pixel % cfg.shape.x) + (f32(sub % axis) + 0.5)/f32(axis);
-    let y = f32(pixel / cfg.shape.x) + (f32(sub / axis) + 0.5)/f32(axis);
+    let y = f32(cfg.chunk.z + pixel / cfg.shape.x) + (f32(sub / axis) + 0.5)/f32(axis);
     let width = f32(cfg.shape.x);
     let height = f32(cfg.shape.y);
     let step = cfg.space.z / height;

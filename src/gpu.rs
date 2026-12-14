@@ -121,17 +121,27 @@ impl ComputeDevice {
 
 static GPU: OnceLock<Result<ComputeDevice, String>> = OnceLock::new();
 
+#[cfg(test)]
 pub fn render(
     request: &RenderRequest,
     current: &AtomicU64,
     preview: bool,
 ) -> Result<Option<Rendered>, String> {
-    dispatch(request, current, preview, false)
+    render_rows(request, current, preview, 0..request.height.max(1))
+}
+
+pub fn render_rows(
+    request: &RenderRequest,
+    current: &AtomicU64,
+    preview: bool,
+    rows: std::ops::Range<usize>,
+) -> Result<Option<Rendered>, String> {
+    dispatch(request, current, preview, false, rows)
 }
 
 // Exercise one workgroup at the actual output scale. The samples are discarded.
 pub fn probe(request: &RenderRequest, current: &AtomicU64) -> String {
-    match dispatch(request, current, true, true) {
+    match dispatch(request, current, true, true, 0..1) {
         Ok(Some(tile)) => tile.renderer,
         Ok(None) => "Cancelled".into(),
         Err(reason) => format!("CPU fallback ({reason})"),
@@ -154,6 +164,7 @@ fn dispatch(
     current: &AtomicU64,
     preview: bool,
     probe: bool,
+    rows: std::ops::Range<usize>,
 ) -> Result<Option<Rendered>, String> {
     let started = Instant::now();
     let cancelled = || current.load(Ordering::Relaxed) != request.generation;
@@ -185,7 +196,7 @@ fn dispatch(
         return Err("compute device is unavailable".into());
     }
     let pipeline = gpu.pipeline(program)?;
-    let total = u32::try_from(width * height * samples * samples)
+    let total = u32::try_from(width * rows.len() * samples * samples)
         .map_err(|_| "too many samples for GPU".to_owned())?;
     let total = if probe { total.min(WORKGROUP) } else { total };
     // Bound kernel work so cancellation can be checked between readbacks.
@@ -237,7 +248,7 @@ fn dispatch(
             return Ok(None);
         }
         let count = (total - first).min(capacity);
-        config.chunk = [first, count, 0, 0];
+        config.chunk = [first, count, rows.start as u32, 0];
         gpu.queue
             .write_buffer(&uniform, 0, bytemuck::bytes_of(&config));
         let mut commands = gpu.device.create_command_encoder(&Default::default());
@@ -276,9 +287,10 @@ fn dispatch(
         return Ok(None);
     }
     Ok(Some(Rendered {
+        allocation: None,
         generation: request.generation,
         width: if probe { total as usize } else { width },
-        height: if probe { 1 } else { height },
+        height: if probe { 1 } else { rows.len() },
         samples: if probe { 1 } else { samples },
         values,
         preview,

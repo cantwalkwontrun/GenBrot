@@ -66,6 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .get(5)
             .and_then(|arg| arg.parse::<usize>().ok())
             .unwrap_or(if deep { 320 } else { 1100 });
+        if !(1..=7680).contains(&width) || !(1..=500_000).contains(&iterations) {
+            return Err("Sample width must be 1–7680 and iterations must be 1–500000.".into());
+        }
         let height = if deep {
             (width * 3 / 4).max(1)
         } else {

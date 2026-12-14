@@ -10,7 +10,7 @@ pub(super) struct ProjectFiles {
     pub recovery: Option<PathBuf>,
     pub autosave_error: Option<String>,
     disk_version: Option<Vec<u8>>,
-    saved: Option<Vec<u8>>,
+    saved: Option<Project>,
     observed: Option<Vec<u8>>,
     due: Option<Instant>,
     playhead: Position,
@@ -43,11 +43,7 @@ impl ProjectFiles {
         self.due = None;
         self.autosave_error = None;
         self.observed = serde_json::to_vec(snapshot).ok();
-        self.saved = if recovered {
-            None
-        } else {
-            self.observed.clone()
-        };
+        self.saved = (!recovered).then(|| snapshot.clone());
         if self.recovery.is_some() {
             self.recovery = new_recovery(path.as_deref());
         }
@@ -72,7 +68,16 @@ impl ProjectFiles {
     }
 
     pub fn is_dirty(&self, snapshot: &Project) -> bool {
-        self.saved.is_none() || self.saved != serde_json::to_vec(snapshot).ok()
+        let Some(saved) = &self.saved else {
+            return true;
+        };
+        let mut content = snapshot.clone();
+        content.timeline_open = saved.timeline_open;
+        content.timeline_preview = saved.timeline_preview;
+        content.playhead = saved.playhead;
+        content.repeat_frame = saved.repeat_frame;
+        content.video.ffmpeg.clone_from(&saved.video.ffmpeg);
+        content != *saved
     }
 
     pub fn observe(&mut self, mut snapshot: Project, moving: bool, context: &egui::Context) {

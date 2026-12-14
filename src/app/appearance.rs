@@ -471,17 +471,7 @@ impl Studio {
                         {
                             self.video_open = true;
                         }
-                        let ready = self.png_frame().is_some();
-                        if ui
-                            .add_enabled(ready, egui::Button::new("PNG"))
-                            .on_hover_text("Save the displayed image as PNG")
-                            .on_disabled_hover_text(
-                                "Pause playback and wait for the finished image.",
-                            )
-                            .clicked()
-                        {
-                            self.export();
-                        }
+                        self.png_controls(ui);
                         if ui
                             .selectable_label(self.timeline.open, "Timeline")
                             .clicked()

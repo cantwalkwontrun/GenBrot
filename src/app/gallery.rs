@@ -185,6 +185,7 @@ impl Gallery {
                             max_iterations: 240,
                             samples: 1,
                         };
+                        job.check_precision()?;
                         let Some(frame) = fractal::render_on(backend, &job, &current, true) else {
                             return Ok(());
                         };
