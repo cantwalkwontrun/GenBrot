@@ -12,6 +12,8 @@ mod gpu;
 mod presets;
 mod project;
 mod timeline;
+#[cfg(windows)]
+mod tray;
 mod video;
 
 use formula::JULIA;
@@ -301,7 +303,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let smoke = args.get(1).is_some_and(|arg| arg == "--smoke-test");
+    let tray_check = args.get(1).is_some_and(|arg| arg == "--tray-smoke-test");
+    let smoke = tray_check || args.get(1).is_some_and(|arg| arg == "--smoke-test");
     let smoke_ms = args
         .get(2)
         .and_then(|arg| arg.parse::<u64>().ok())
@@ -327,7 +330,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     context.request_repaint();
                 });
             }
-            Ok(Box::new(app::Studio::new(cc)))
+            Ok(Box::new(app::Studio::new(cc, !smoke || tray_check)))
         }),
     )?;
     Ok(())

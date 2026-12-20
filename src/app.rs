@@ -213,6 +213,8 @@ pub struct Studio {
     fit_target: f64,
     view: View,
     project_files: ProjectFiles,
+    #[cfg(windows)]
+    tray: Option<crate::tray::Icon>,
     about_open: bool,
     prompt: Option<Prompt>,
     closing: bool,
@@ -296,8 +298,18 @@ pub struct Studio {
 }
 
 impl Studio {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::with_context(&cc.egui_ctx)
+    pub fn new(cc: &eframe::CreationContext<'_>, _interactive: bool) -> Self {
+        let app = Self::with_context(&cc.egui_ctx);
+        #[cfg(windows)]
+        if _interactive {
+            let mut app = app;
+            app.tray = crate::tray::Icon::attach(cc);
+            if app.tray.is_none() {
+                app.project_files.status = "Windows notification icon unavailable.".into();
+            }
+            return app;
+        }
+        app
     }
 
     fn with_context(ctx: &egui::Context) -> Self {
@@ -389,6 +401,8 @@ impl Studio {
             fit_target: 10.0,
             view: View::default(),
             project_files: ProjectFiles::default(),
+            #[cfg(windows)]
+            tray: None,
             about_open: false,
             prompt: None,
             closing: false,
@@ -3329,6 +3343,12 @@ impl eframe::App for Studio {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         self.set_minimized(minimized);
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray
+            && tray.take_about()
+        {
+            self.about_open = true;
+        }
         self.receive_video();
         self.handle_close(ctx);
         self.advance_queue(ctx);

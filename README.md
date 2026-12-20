@@ -2,9 +2,17 @@
 
 An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](https://github.com/Divetoxx/Mandelbrot/releases/tag/v6.1.0). It calculates the image as you navigate. Dark pixels have reached the iteration limit without escaping. Membership of the set can still be uncertain.
 
-## GenBrot 0.6.0 Preview 8
+## GenBrot 0.6.0 Preview 9
 
-[Download Preview 8 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.8) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest). The in-app update link opens the stable release.
+[Download Preview 9 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.9) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest). The in-app update link opens the stable release.
+
+### Windows notification area
+
+Preview 9 adds a Silk icon beside the clock while GenBrot is running. If you cannot see it, open the hidden icons arrow. You can drag the icon onto the visible part of the taskbar. Windows controls which icons stay visible.
+
+- Click the icon to bring GenBrot forward or restore a minimised window.
+- Right-click for **Show GenBrot**, **Minimise**, **About GenBrot** and **Exit**.
+- Minimise keeps GenBrot running. The window close button and **Exit** both use the existing unsaved project and active export checks. Closing the app removes the icon.
 
 ### Preview 8 changes
 
