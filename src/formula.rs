@@ -216,6 +216,137 @@ pub struct Formula {
 }
 
 impl Formula {
+    pub fn spatially_constant(&self) -> bool {
+        !self
+            .program
+            .seed
+            .0
+            .iter()
+            .chain(&self.program.recurrence.0)
+            .any(|i| matches!(i, Instruction::Pixel))
+    }
+    // Track pixel-dependent expressions and the scale of a one-sample
+    // displacement through the postfix tree. Evaluate constant subtrees with
+    // the current frame's parameters before testing an additive offset.
+    pub fn loses_offset(&self, spacing: f64, epsilon: f64, iterations: u32) -> bool {
+        self.offset_check(spacing, epsilon, iterations, 0.)
+    }
+    pub fn loses_offset_at(
+        &self,
+        view: &crate::fractal::View,
+        spacing: f64,
+        epsilon: f64,
+        iterations: u32,
+    ) -> bool {
+        let extent = view.re.to_f64().hypot(view.im.to_f64());
+        self.offset_check(spacing, epsilon, iterations, extent)
+    }
+    fn offset_check(&self, spacing: f64, epsilon: f64, iterations: u32, extent: f64) -> bool {
+        #[derive(Clone, Copy)]
+        enum Term {
+            Uniform(Complex64),
+            Spatial(f64),
+        }
+        use Term::*;
+        let uniform = self.spatially_constant();
+        // A constant image still has a dynamic recurrence. Use the seed's
+        // magnitude as the initial increment when probing single precision.
+        let spacing = if uniform {
+            let seed = self
+                .program
+                .seed
+                .evaluate(
+                    &Inputs {
+                        c: Complex64::ZERO,
+                        z: Complex64::ZERO,
+                        previous: Complex64::ZERO,
+                        iteration: 0,
+                        parameters: &self.values,
+                    },
+                    &mut Scratch::default(),
+                )
+                .norm();
+            if seed == 0. { 1. } else { seed }
+        } else {
+            spacing
+        };
+        for (is_seed, expression) in [
+            (true, &self.program.seed),
+            (false, &self.program.recurrence),
+        ] {
+            let n = if expression
+                .0
+                .iter()
+                .any(|op| matches!(op, Instruction::Iteration))
+            {
+                iterations
+            } else {
+                0
+            };
+            for iteration in [0, n / 2, n].into_iter().take(if n == 0 { 1 } else { 3 }) {
+                let mut stack = Vec::with_capacity(expression.0.len());
+                for &op in &expression.0 {
+                    let term = match op {
+                        Instruction::Pixel | Instruction::Value | Instruction::Previous => {
+                            Spatial(spacing)
+                        }
+                        Instruction::Iteration => Uniform((iteration as f64).into()),
+                        Instruction::Constant(v) => Uniform(v),
+                        Instruction::Parameter(i) => Uniform(self.values[i].into()),
+                        Instruction::Unary(f) => match stack.pop().unwrap() {
+                            Uniform(x) => Uniform(f.apply(x)),
+                            Spatial(d) => Spatial(match f {
+                                // Near zero the linear displacement estimate can
+                                // badly overstate the variation after a power.
+                                Unary::IntegerPower(n)
+                                    if n > 1
+                                        && d < 1.
+                                        && !uniform
+                                        && extent <= spacing
+                                        && (is_seed
+                                            || !expression.0.iter().any(|op| {
+                                                matches!(
+                                                    op,
+                                                    Instruction::Value | Instruction::Previous
+                                                )
+                                            }))
+                                        && n <= 3 =>
+                                {
+                                    d.powi(n).max(f64::MIN_POSITIVE)
+                                }
+                                Unary::Log if uniform => 1.,
+                                _ => d,
+                            }),
+                        },
+                        Instruction::Binary(f) => {
+                            let b = stack.pop().unwrap();
+                            let a = stack.pop().unwrap();
+                            match (a, b) {
+                                (Uniform(x), Uniform(y)) => Uniform(f.apply(x, y)),
+                                (Spatial(d), Uniform(x)) | (Uniform(x), Spatial(d)) => {
+                                    let scale = x.norm();
+                                    if matches!(f, Binary::Add | Binary::Subtract)
+                                        && d > 0.
+                                        && 2. * epsilon * scale > d
+                                    {
+                                        return true;
+                                    }
+                                    Spatial(match f {
+                                        Binary::Multiply => d * scale,
+                                        Binary::Divide if matches!(a, Spatial(_)) => d / scale,
+                                        _ => d,
+                                    })
+                                }
+                                (Spatial(d), Spatial(e)) => Spatial(d.min(e)),
+                            }
+                        }
+                    };
+                    stack.push(term);
+                }
+            }
+        }
+        false
+    }
     pub fn gpu_program(&self) -> Result<(&str, Uniforms, f32, usize), &'static str> {
         let shader = self
             .program
@@ -258,14 +389,19 @@ impl Formula {
         // Round both the radius and the seed in the same domain before squaring.
         let radius = self.escape_squared.sqrt() as f32;
         let radius_squared = radius * radius;
-        if !self
-            .program
-            .seed
-            .0
-            .iter()
-            .any(|op| matches!(op, Instruction::Pixel))
-        {
-            let z = self.program.seed.evaluate(&inputs, &mut scratch);
+        for expression in [&self.program.seed, &self.program.recurrence] {
+            if expression.0.iter().any(|op| {
+                matches!(
+                    op,
+                    Instruction::Pixel
+                        | Instruction::Value
+                        | Instruction::Previous
+                        | Instruction::Iteration
+                )
+            }) {
+                continue;
+            }
+            let z = expression.evaluate(&inputs, &mut scratch);
             let r = z.re as f32;
             let i = z.im as f32;
             let squared = r * r + i * i;
@@ -273,7 +409,7 @@ impl Formula {
                 || ((r != 0.0 && i != 0.0)
                     && (squared - radius_squared).abs() <= 4.0 * f32::EPSILON * radius_squared)
             {
-                return Err("initial escape threshold needs double precision");
+                return Err("constant escape threshold needs double precision");
             }
         }
         Ok((
@@ -286,7 +422,7 @@ impl Formula {
 
     // Adapt c ± a constant (including time-evaluated parameters) to take the
     // small pixel offset as input. Subtract the centre in fixed point first.
-    pub fn relative_to(&self, view: &crate::fractal::View) -> Option<Self> {
+    pub fn relative_to(&self, view: &crate::fractal::View, spacing: f64) -> Option<Self> {
         use crate::fixed::Fixed;
         use Instruction::{Constant, Parameter, Pixel};
         let translate = |expression: &Expression| {
@@ -302,37 +438,45 @@ impl Formula {
                 expression.1.clone(),
             );
             let mut precise = Vec::new();
-            let mut code = bound.fold(Some(&mut precise));
-            for index in 0..code.len() {
-                if !matches!(code[index], Pixel) {
+            let instructions = bound.fold(Some(&mut precise));
+            let mut code = Vec::with_capacity(instructions.len());
+            let mut index = 0;
+            while index < instructions.len() {
+                let op = instructions[index];
+                index += 1;
+                code.push(op);
+                if !matches!(op, Pixel) {
                     continue;
                 }
-                let Constant(offset) = *code.get(index + 1)? else {
-                    return None;
-                };
-                let sign = match code.get(index + 2)? {
-                    Instruction::Binary(Binary::Subtract) => -1.,
-                    Instruction::Binary(Binary::Add) => 1.,
-                    _ => return None,
-                };
-                if !offset.is_finite() {
+                // Fold the entire consecutive c +/- constant chain before rounding.
+                let (mut x, mut y) = (view.re.clone(), view.im.clone());
+                let start = index;
+                while let Some(&Constant(offset)) = instructions.get(index) {
+                    let sign = match instructions.get(index + 1) {
+                        Some(Instruction::Binary(Binary::Subtract)) => -1,
+                        Some(Instruction::Binary(Binary::Add)) => 1,
+                        _ => break,
+                    };
+                    if !offset.is_finite() {
+                        return None;
+                    }
+                    let (mut dx, mut dy) = precise[index].clone().unwrap_or_else(|| {
+                        (Fixed::from_f64(offset.re), Fixed::from_f64(offset.im))
+                    });
+                    if sign < 0 {
+                        dx.0 = -dx.0;
+                        dy.0 = -dy.0;
+                    }
+                    x = x.add(&dx);
+                    y = y.add(&dy);
+                    index += 2;
+                }
+                let (x, y) = (x.to_f64(), y.to_f64());
+                if index == start || x.abs().max(y.abs()) * 2. * f64::EPSILON > spacing {
                     return None;
                 }
-                let (mut dx, mut dy) = precise[index + 1]
-                    .clone()
-                    .unwrap_or_else(|| (Fixed::from_f64(offset.re), Fixed::from_f64(offset.im)));
-                if sign < 0. {
-                    dx.0 = -dx.0;
-                    dy.0 = -dy.0;
-                }
-                let x = view.re.add(&dx).to_f64();
-                let y = view.im.add(&dy).to_f64();
-                let step = view.span();
-                if x.abs().max(y.abs()) * f64::EPSILON > step / 65536.0 {
-                    return None;
-                }
-                code[index + 1] = Constant(Complex64::new(x, y));
-                code[index + 2] = Instruction::Binary(Binary::Add);
+                code.push(Constant(Complex64::new(x, y)));
+                code.push(Instruction::Binary(Binary::Add));
             }
             Some(Expression(code, Default::default()))
         };
@@ -480,6 +624,7 @@ enum Unary {
     Cos,
     Exp,
     Log,
+    LogOnePlus,
     Sqrt,
 }
 
@@ -502,6 +647,13 @@ impl Unary {
             Self::Cos => value.cos(),
             Self::Exp => value.exp(),
             Self::Log => value.ln(),
+            // |1+z|² = 1 + 2 Re(z) + |z|². Avoid rounding away the
+            // displacement before taking the logarithm near the origin.
+            Self::LogOnePlus if value.norm_sqr() < 0.25 => Complex64::new(
+                0.5 * (2. * value.re + value.norm_sqr()).ln_1p(),
+                value.im.atan2(1. + value.re),
+            ),
+            Self::LogOnePlus => (Complex64::ONE + value).ln(),
             Self::Sqrt => value.sqrt(),
         }
     }
@@ -553,6 +705,75 @@ fn small_integer(value: f64) -> Option<i32> {
 type Anchor = (crate::fixed::Fixed, crate::fixed::Fixed);
 
 impl Expression {
+    // Keep the original decimal operands until a literal sum or difference
+    // has been evaluated. This runs once, before CPU and shader code diverge.
+    fn decimal_sums(self) -> Self {
+        use crate::fixed::Fixed;
+        let mut ops = Vec::new();
+        let mut literals = std::collections::BTreeMap::<usize, String>::new();
+        for (i, op) in self.0.into_iter().enumerate() {
+            let n = ops.len();
+            if let Some(text) = self.1.get(&i) {
+                literals.insert(n, text.clone());
+            }
+            if let Instruction::Binary(f @ (Binary::Add | Binary::Subtract)) = op
+                && n >= 2
+                && let (Some(a), Some(b)) = (literals.get(&(n - 2)), literals.get(&(n - 1)))
+                && let (Ok(x), Ok(y)) = (Fixed::parse(a), Fixed::parse(b))
+                && (x.to_f64().abs().max(y.to_f64().abs()) >= 1e12 || a.len().max(b.len()) > 15)
+            {
+                let sum = if matches!(f, Binary::Add) {
+                    x.add(&y)
+                } else {
+                    x.sub(&y)
+                };
+                let value = sum.to_f64();
+                if value.is_finite() {
+                    ops.truncate(n - 2);
+                    ops.push(Instruction::Constant(value.into()));
+                    literals.remove(&(n - 1));
+                    literals.insert(n - 2, sum.storage_decimal());
+                    continue;
+                }
+            }
+            ops.push(op);
+        }
+        Self(ops, literals)
+    }
+    // Only remove exact inverse pairs applied directly to c. Match decimal
+    // spellings as well as values: distinct anchors may round to the same f64.
+    fn cancel_offsets(self) -> Self {
+        use Instruction::{Binary as Op, Constant, Parameter, Pixel};
+        let mut out = Vec::new();
+        let mut anchors = std::collections::BTreeMap::new();
+        for (i, op) in self.0.into_iter().enumerate() {
+            if let Some(literal) = self.1.get(&i) {
+                anchors.insert(out.len(), literal.clone());
+            }
+            out.push(op);
+            if let [.., Pixel, a, Op(first), b, Op(second)] = out.as_slice() {
+                let n = out.len();
+                let same = match (a, b) {
+                    (Constant(x), Constant(y)) => {
+                        x == y && anchors.get(&(n - 4)) == anchors.get(&(n - 2))
+                    }
+                    (Parameter(x), Parameter(y)) => x == y,
+                    _ => false,
+                };
+                if same
+                    && matches!(
+                        (first, second),
+                        (Binary::Add, Binary::Subtract) | (Binary::Subtract, Binary::Add)
+                    )
+                {
+                    out.truncate(n - 4);
+                    anchors.remove(&(n - 4));
+                    anchors.remove(&(n - 2));
+                }
+            }
+        }
+        Self(out, anchors)
+    }
     // Collapse literal subexpressions in CPU precision before narrowing shader constants.
     // Keep the original instructions for project fingerprints and the CPU evaluator.
     fn shader_instructions(&self) -> Vec<Instruction> {
@@ -578,6 +799,12 @@ impl Expression {
                         .map(|x| (x, Fixed::zero())),
                     (Unary(self::Unary::Negate), [.., Some((x, y))]) => {
                         Some((Fixed(-&x.0), Fixed(-&y.0)))
+                    }
+                    (Binary(self::Binary::Add), [.., Some((x, y)), Some((a, b))]) => {
+                        Some((x.add(a), y.add(b)))
+                    }
+                    (Binary(self::Binary::Subtract), [.., Some((x, y)), Some((a, b))]) => {
+                        Some((x.sub(a), y.sub(b)))
                     }
                     (Binary(self::Binary::Complex), [.., Some((x, _)), Some((y, _))]) => {
                         Some((x.clone(), y.clone()))
@@ -690,6 +917,7 @@ impl Expression {
                         Unary::Sin => format!("csin(v{value})"),
                         Unary::Cos => format!("ccos(v{value})"),
                         Unary::Exp => format!("cexp(v{value})"),
+                        Unary::LogOnePlus => return Err("log(1+x) needs stable double precision"),
                         Unary::Log => format!("clog(v{value})"),
                         Unary::Sqrt => format!("cpow(v{value}, vec2<f32>(0.5, 0.0))"),
                     }
@@ -770,7 +998,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         if parser.peek().is_some() {
             return Err(parser.error("Unexpected input. Use * for multiplication."));
         }
-        Ok(Expression(parser.instructions, parser.decimals))
+        Ok(Expression(parser.instructions, parser.decimals)
+            .decimal_sums()
+            .cancel_offsets())
     }
 
     fn peek(&mut self) -> Option<u8> {
@@ -953,12 +1183,107 @@ impl<'a, 'b> Parser<'a, 'b> {
             _ => return Err(self.error(&format!("Unknown function '{name}'."))),
         };
         self.pos += 1; // Opening parenthesis.
+        let start = self.instructions.len();
         self.expression(0, depth)?;
         if unary.is_none() {
             self.expect(b',')?;
             self.expression(0, depth)?;
         }
         self.expect(b')')?;
+        // log((k+x)/k) needs the same log1p path as log(1+x/k).
+        // Only rewrite identical short literal operands of the outer sum.
+        let end = self.instructions.len();
+        if matches!(unary, Some(Unary::Log))
+            && end >= start + 5
+            && matches!(
+                self.instructions[end - 1],
+                Instruction::Binary(Binary::Divide)
+            )
+            && matches!(self.instructions[end - 3], Instruction::Binary(Binary::Add))
+            && let Instruction::Constant(k) = self.instructions[end - 2]
+            && k.re > 0.
+            && k.im == 0.
+            && self.decimals.get(&(end - 2)).is_some_and(|v| v.len() <= 15)
+        {
+            let mut depth = 1;
+            let mut right = end - 4;
+            for i in (start..=end - 4).rev() {
+                match self.instructions[i] {
+                    Instruction::Binary(_) => depth += 1,
+                    Instruction::Unary(_) => {}
+                    _ => depth -= 1,
+                }
+                if depth == 0 {
+                    right = i;
+                    break;
+                }
+            }
+            let same = |i: usize| {
+                matches!(self.instructions[i],Instruction::Constant(v) if v==k)
+                    && self.decimals.get(&i) == self.decimals.get(&(end - 2))
+            };
+            let index = if right == start + 1 && same(start) {
+                Some(start)
+            } else if right == end - 4 && same(right) {
+                Some(right)
+            } else {
+                None
+            };
+            if let Some(index) = index {
+                self.instructions.remove(end - 3);
+                self.instructions.remove(index);
+                self.decimals.remove(&index);
+                let tail = self.decimals.split_off(&index);
+                self.decimals.extend(
+                    tail.into_iter()
+                        .map(|(i, s)| (i - 1 - usize::from(i > end - 3), s)),
+                );
+                return self.emit(Instruction::Unary(Unary::LogOnePlus));
+            }
+        }
+        // Recognise either order of the outer sum only. A leading 1
+        // in (1+x)+y is not itself an operand of that outer addition.
+        if matches!(unary, Some(Unary::Log))
+            && matches!(
+                self.instructions.last(),
+                Some(Instruction::Binary(Binary::Add))
+            )
+        {
+            let last = self.instructions.len() - 2;
+            let mut pending = 1;
+            let mut right = last;
+            for index in (start..=last).rev() {
+                match self.instructions[index] {
+                    Instruction::Binary(_) => pending += 1,
+                    Instruction::Unary(_) => {}
+                    _ => pending -= 1,
+                }
+                if pending == 0 {
+                    right = index;
+                    break;
+                }
+            }
+            let one = |i: usize| {
+                matches!(self.instructions[i],Instruction::Constant(v) if v==Complex64::ONE)
+                    && self.decimals.get(&i).is_some_and(|s| s.len() <= 15)
+            };
+            let remove = if right == start + 1 && one(start) {
+                Some(start)
+            } else if right == last && one(last) {
+                Some(last)
+            } else {
+                None
+            };
+            if let Some(index) = remove {
+                self.instructions.pop();
+                self.instructions.remove(index);
+                self.decimals.remove(&index);
+                let tail = self.decimals.split_off(&index);
+                self.decimals
+                    .extend(tail.into_iter().map(|(i, s)| (i - 1, s)));
+                return self.emit(Instruction::Unary(Unary::LogOnePlus));
+            }
+        }
         self.emit(unary.map_or(Instruction::Binary(Binary::Complex), Instruction::Unary))
     }
 }

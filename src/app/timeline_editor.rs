@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct TimelineEditor {
     pub open: bool,
+    pub play_blocked: bool,
     pub preview: bool,
     pub position: Position,
     pub tracks: Tracks,
@@ -28,6 +29,15 @@ pub(super) struct TimelineEditor {
 impl TimelineEditor {
     pub fn is_moving(&self) -> bool {
         self.preview && (self.playback.is_some() || self.scrubbing)
+    }
+
+    pub fn play_from_start(&mut self, options: &crate::video::VideoOptions) {
+        self.pause();
+        self.clear_selection();
+        self.set_repeats(options);
+        self.open = true;
+        self.display_output(options.timing(), 0);
+        self.playback = Some((Instant::now(), 0));
     }
 
     pub fn pause(&mut self) {
@@ -85,11 +95,123 @@ impl TimelineEditor {
         timing.position(timing.frame(self.position))
     }
 
-    pub fn retime(&mut self, timing: Timing) {
+    pub fn seek_cinema(&mut self, p: Position, timing: Timing) {
+        self.clear_selection();
+        self.seek_key(p, timing);
+    }
+    fn seek_key(&mut self, p: Position, timing: Timing) {
+        let output = self.output_frame(timing);
+        self.playback = None;
+        let cycle = self.repeats.cycle(timing);
+        let base = output / cycle * cycle;
+        let source = timing.frame(p);
+        let backwards = self.repeats.ping_pong && output % cycle > timing.last_frame();
+        let offset = if backwards && (source != 0 || base + cycle < self.repeats.frames(timing)) {
+            cycle - source
+        } else {
+            source
+        };
+        self.position = p;
+        self.restore_repeat_frame(timing, Some(base + offset));
+        self.open = true;
+        self.preview = true;
+    }
+
+    fn cinema_lane<const N: usize>(
+        &mut self,
+        ui: &mut egui::Ui,
+        timing: Timing,
+        label: &str,
+        keys: &crate::cinema::Keys<N>,
+        active: bool,
+        summary: String,
+    ) {
+        let selected = timing.frame(self.position);
+        let collision = keys
+            .windows(2)
+            .any(|s| timing.frame(s[0].0) == timing.frame(s[1].0));
+        let accent = if collision {
+            ui.visuals().warn_fg_color
+        } else if active {
+            ui.visuals().hyperlink_color
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.horizontal(|ui| {
+            let title = if collision {
+                format!("{label} !")
+            } else {
+                label.into()
+            };
+            ui.add_sized(
+                [82., 20.],
+                egui::Label::new(RichText::new(title).color(accent)),
+            )
+            .on_hover_text(if collision {
+                "Multiple keys share a frame. Move them apart in the sidebar."
+            } else {
+                "Select a diamond to edit its key in the sidebar."
+            });
+            let width = (ui.available_width() * 0.63).max(40.);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 19.), Sense::click());
+            let track = rect.shrink2(vec2(6., 0.));
+            let x = |frame: u32| {
+                track.left() + track.width() * frame as f32 / timing.last_frame().max(1) as f32
+            };
+            let y = track.center().y;
+            ui.painter().hline(
+                track.x_range(),
+                y,
+                Stroke::new(1., accent.gamma_multiply(0.42)),
+            );
+            for (p, _) in keys {
+                let c = pos2(x(timing.frame(*p)), y);
+                let size = if timing.frame(*p) == selected { 6. } else { 4. };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        c + vec2(0., -size),
+                        c + vec2(size, 0.),
+                        c + vec2(0., size),
+                        c - vec2(size, 0.),
+                    ],
+                    accent,
+                    Stroke::NONE,
+                ));
+            }
+            ui.painter().vline(
+                x(selected),
+                rect.y_range(),
+                Stroke::new(1., ui.visuals().text_color()),
+            );
+            if response.clicked()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let nearest = keys.iter().min_by(|a, b| {
+                    (x(timing.frame(a.0)) - pos.x)
+                        .abs()
+                        .total_cmp(&(x(timing.frame(b.0)) - pos.x).abs())
+                });
+                let at = nearest
+                    .filter(|k| (x(timing.frame(k.0)) - pos.x).abs() < 8.)
+                    .map(|k| k.0)
+                    .unwrap_or_else(|| {
+                        timing.position(
+                            (((pos.x - track.left()) / track.width()).clamp(0., 1.)
+                                * timing.last_frame() as f32)
+                                .round() as u32,
+                        )
+                    });
+                self.seek_cinema(at, timing);
+            }
+            ui.add(egui::Label::new(&summary).truncate())
+                .on_hover_text(summary);
+        });
+    }
+    pub fn retime(&mut self, _timing: Timing) {
         self.pause();
         self.output_index = None;
         self.clear_selection();
-        self.position = self.preview_position(timing);
+        // Keep the exact timestamp. preview_position alone snaps to the new grid.
     }
 
     fn seek(&mut self, position: Position) {
@@ -121,7 +243,13 @@ impl TimelineEditor {
     }
 
     /// Reports changes that affect the image at the playhead.
-    pub fn show(&mut self, ui: &mut egui::Ui, timing: Timing, parameters: &[Parameter]) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        timing: Timing,
+        parameters: &[Parameter],
+        colours: &crate::fractal::ColourSettings,
+    ) -> bool {
         let before = (self.preview, self.position, self.is_moving());
         let tracks_before = self.tracks.clone();
         let output_frames = self.repeats.frames(timing);
@@ -132,9 +260,14 @@ impl TimelineEditor {
             let playing = self.playback.is_some();
             if ui
                 .add_enabled(
-                    output_frames > 1,
+                    playing || (!self.play_blocked && output_frames > 1),
                     egui::Button::new(if playing { "Pause" } else { "Play" }),
                 )
+                .on_disabled_hover_text(if self.play_blocked {
+                    "Correct the formula to start playback."
+                } else {
+                    "Add another frame to play."
+                })
                 .clicked()
             {
                 if playing {
@@ -177,16 +310,18 @@ impl TimelineEditor {
             {
                 self.restore = Some(false);
             }
-            if ui
+            let command = ui
                 .add_enabled(
                     !parameters.is_empty(),
                     egui::Button::new("Key all live values"),
                 )
                 .on_hover_text(
                     "Add a key here for every Formula editor slider using its live value.",
-                )
-                .clicked()
-            {
+                );
+            if command.is_pointer_button_down_on() {
+                self.pause();
+            }
+            if command.clicked() {
                 let mut tracks = self.tracks.clone();
                 match parameters.iter().try_for_each(|parameter| {
                     tracks.set_key(&parameter.name, self.position, parameter.value)
@@ -238,8 +373,40 @@ impl TimelineEditor {
             self.scrubbing = scrub.dragged();
         });
 
+        let p = self.preview_position(timing);
+        let cam = &colours.camera;
+        let [r, t, z] = cam.timed_pose(p, timing, self.repeats.ping_pong);
+        self.cinema_lane(
+            ui,
+            timing,
+            "Camera",
+            &cam.keys,
+            cam.recorded || cam.animate,
+            format!("{r:.1}° · tilt {t:.1}° · lens {z:.2}×"),
+        );
+        let mut fx = colours.effects.clone();
+        fx.at(p, timing.frame(p));
+        let levels = fx.base();
+        let mut text = if fx.enabled {
+            format!("Mix {:.0}%", fx.mix * 100.)
+        } else {
+            "Bypassed".to_owned()
+        };
+        for (level, name) in levels.iter().zip(crate::cinema::CHANNELS) {
+            if *level > 0. {
+                text.push_str(&format!(" · {name} {:.1}%", level * 100.));
+            }
+        }
+        self.cinema_lane(
+            ui,
+            timing,
+            "Effects",
+            &fx.keys,
+            fx.enabled && fx.recorded,
+            text,
+        );
         if parameters.is_empty() {
-            ui.small("Open the Formula editor and add a named parameter to make a track.");
+            ui.small("Use Camera and Effects in the sidebars to add keys. Named formula parameters appear here too.");
         } else {
             if !parameters
                 .iter()
@@ -358,7 +525,7 @@ impl TimelineEditor {
                             name: parameter.name.clone(),
                             position: key.position,
                         });
-                        self.seek(key.position);
+                        self.seek_key(key.position,timing);
                     }
                 }
             }
@@ -407,10 +574,13 @@ impl TimelineEditor {
                     })
             };
             let nearest = response.hover_pos().and_then(nearest_key);
-            let drag_start = response
+            let press=super::navigation::pressed_at(&response);
+            if press.is_some(){self.playback=None;}
+            let complete=press.zip(super::navigation::release_position(ui.ctx())).filter(|(a,b)|a.distance(*b)>4.);
+            let drag_start = complete.map(|(a,_)|a).or_else(||response
                 .drag_started()
                 .then(|| ui.input(|input| input.pointer.press_origin()))
-                .flatten()
+                .flatten())
                 .and_then(|pointer| nearest_key(pointer).map(|key| (pointer, key)));
             if let Some(track) = track {
                 for (i,key) in track.keys().iter().enumerate() {
@@ -466,8 +636,8 @@ impl TimelineEditor {
                     before: self.tracks.clone(),
                 });
             }
-            if (response.clicked() || response.dragged())
-                && let Some(pointer) = response.interact_pointer_pos()
+            if (complete.is_some() || response.clicked() || response.dragged() || response.drag_stopped())
+                && let Some(pointer) = super::navigation::release_position(ui.ctx()).or_else(||response.interact_pointer_pos())
             {
                 response.request_focus();
                 let raw_position = position_at(pointer);
@@ -535,10 +705,10 @@ impl TimelineEditor {
                     snapped
                 };
                 self.selected = Some(parameter.name.clone());
-                self.seek(position);
+                self.seek_key(position,timing);
                 self.scrubbing |= response.dragged();
             }
-            if response.drag_stopped() {
+            if complete.is_some() || response.drag_stopped() {
                 self.key_drag = None;
             }
             ui.painter().vline(
@@ -582,23 +752,26 @@ impl TimelineEditor {
             let max = parameter.max.max(value);
             let slider = ui
                 .add(parameter_slider(&mut value, min, max).clamping(egui::SliderClamping::Edits));
+            if slider.is_pointer_button_down_on(){self.pause();}
             if slider.changed() {
                 edited |= self.set_key(name, value);
             }
             self.scrubbing |= slider.dragged();
-            if ui
+            let command=ui
                 .button("Add key")
-                .on_hover_text("Keep the current value at the playhead.")
-                .clicked()
+                .on_hover_text("Keep the current value at the playhead.");
+            if command.is_pointer_button_down_on() { self.pause(); }
+            if command.clicked()
             {
                 edited |= self.set_key(name, value);
             }
-            if ui
+            let command=ui
                 .button("Key live value")
                 .on_hover_text(
                     "Copy this parameter from the Formula editor into a key at the playhead.",
-                )
-                .clicked()
+                );
+            if command.is_pointer_button_down_on() { self.pause(); }
+            if command.clicked()
             {
                 edited |= self.set_key(name, parameter.value);
             }
@@ -649,11 +822,19 @@ impl TimelineEditor {
                         )
                         .on_hover_text("Drag or type to move this key to another frame.");
                     self.scrubbing |= frame_control.dragged();
-                    if frame_control.changed() {
+                    if frame_control.is_pointer_button_down_on() {
+                        self.playback = None;
+                    }
+                    if super::navigation::frame_drag(
+                        &frame_control,
+                        timing.frame(key.position) + 1,
+                        &mut frame,
+                        timing.frames(),
+                    ) {
                         let target = timing.position(frame - 1);
                         match self.tracks.move_key(name, key.position, target, timing) {
                             Ok(()) => {
-                                self.seek(target);
+                                self.seek_key(target, timing);
                                 self.selected_keys.clear();
                                 self.selected_keys.insert(KeyRef {
                                     name: name.clone(),
@@ -666,17 +847,18 @@ impl TimelineEditor {
                         }
                     }
                 }
-                if ui
-                    .add_enabled(
-                        key.is_some() || !self.selected_keys.is_empty(),
-                        egui::Button::new(if self.selected_keys.is_empty() {
-                            format!("Delete {name} key")
-                        } else {
-                            format!("Delete selected ({})", self.selected_keys.len())
-                        }),
-                    )
-                    .clicked()
-                {
+                let command = ui.add_enabled(
+                    key.is_some() || !self.selected_keys.is_empty(),
+                    egui::Button::new(if self.selected_keys.is_empty() {
+                        format!("Delete {name} key")
+                    } else {
+                        format!("Delete selected ({})", self.selected_keys.len())
+                    }),
+                );
+                if command.is_pointer_button_down_on() {
+                    self.pause();
+                }
+                if command.clicked() {
                     if self.selected_keys.is_empty() {
                         self.tracks.remove_key(name, self.position);
                     } else {
@@ -746,8 +928,10 @@ mod tests {
         assert!(!editor.is_moving());
         assert!(editor.set_key("a", 0.1));
         assert_eq!(editor.output_frame(timing), 11);
-        editor.seek(timing.position(2));
-        assert_eq!(editor.output_frame(timing), 2);
+        editor.seek_key(timing.position(2), timing);
+        assert_eq!(editor.output_frame(timing), 10);
+        editor.seek_key(timing.position(1), timing);
+        assert_eq!(editor.output_frame(timing), 11);
     }
 
     #[test]
@@ -776,7 +960,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    editor.show(ui, timing, &parameters);
+                    editor.show(ui, timing, &parameters, &Default::default());
                 },
             )
         };
@@ -866,7 +1050,7 @@ mod tests {
             project.tracks = editor.tracks.clone();
             let previous = project.clone();
             let result = crate::app::headless(&context, input, |ui| {
-                editor.show(ui, timing, &parameters);
+                editor.show(ui, timing, &parameters, &Default::default());
             });
             project.tracks = editor.tracks.clone();
             history.observe(previous, &project, context.input(|i| i.pointer.any_down()));
@@ -935,3 +1119,155 @@ mod tests {
         assert_eq!(history.step(false, previous).unwrap().tracks, moved);
     }
 }
+
+#[cfg(test)]
+mod preview5_keys {
+    use super::*;
+    use crate::app::{Studio, headless};
+    use crate::cinema::Camera;
+
+    fn click_camera(ctx: &egui::Context, studio: &mut Studio, label: &str) {
+        let mut draw = |events| {
+            headless(
+                ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(400., 1600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| studio.camera_controls(ui),
+            )
+        };
+        let f = draw(vec![]);
+        let p = f
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing control {label}"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: p,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        draw(vec![
+            egui::Event::PointerMoved(p),
+            button(true),
+            button(false),
+        ]);
+    }
+
+    #[test]
+    fn retiming_does_not_redirect_remove_key_to_a_neighbour() {
+        let ctx = egui::Context::default();
+        let mut s = Studio::with_context(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        s.video_options.fps = 30;
+        s.video_options.seconds = 1.;
+        let old = s.video_timing();
+        let a = (old.position(1), [15., 0., 1.]);
+        let b = (old.position(2), [35., 0., 1.]);
+        s.colours.camera = Camera {
+            recorded: true,
+            keys: vec![a, b],
+            ..Default::default()
+        };
+        s.timeline.seek_cinema(b.0, old);
+        s.video_options.fps = 4;
+        s.timeline.retime(s.video_timing());
+        assert_eq!(
+            s.timeline.preview_position(s.video_timing()),
+            Position::START
+        );
+        click_camera(&ctx, &mut s, "Camera · advanced");
+        click_camera(&ctx, &mut s, "Remove key");
+        assert_eq!(
+            s.colours.camera.keys,
+            vec![a],
+            "selected second key before changing FPS"
+        );
+    }
+
+    #[test]
+    fn advanced_automation_should_not_alias_every_turn_to_zero() {
+        let ctx = egui::Context::default();
+        let mut s = Studio::with_context(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        s.video_options.fps = 4;
+        s.video_options.seconds = 1.;
+        s.video_options.ping_pong = false;
+        s.colours.camera = Camera {
+            axes: [0., 0., 1., 0., 0., 0., 1., 4.],
+            ..Default::default()
+        };
+        click_camera(&ctx, &mut s, "Camera · advanced");
+        click_camera(&ctx, &mut s, "Automate camera");
+        let c = &s.colours.camera;
+        assert!(c.animate);
+        let t = s.video_timing();
+        let angles: Vec<_> = (0..t.frames())
+            .map(|i| c.timed_pose(t.position(i), t, false)[0])
+            .collect();
+        assert!(
+            t.frames() >= c.minimum_frames(false),
+            "four requested turns sampled as {angles:?}, need at least 16 frames"
+        );
+    }
+
+    #[test]
+    fn shortest_just_below_half_a_turn_takes_the_positive_arc() {
+        let end = f32::from_bits(180f32.to_bits() - 1);
+        let c = Camera {
+            shortest: true,
+            recorded: true,
+            keys: vec![
+                (Position::START, [0., 0., 1.]),
+                (Position::END, [end, 0., 1.]),
+            ],
+            ..Default::default()
+        };
+        assert!(c.valid());
+        let r = c.key_pose(Position::from_fraction(0.5))[0];
+        assert!(
+            (r - end / 2.).abs() < 0.001,
+            "0 -> {end} passed through {r}"
+        );
+    }
+
+    #[test]
+    fn reverse_seek_preserves_each_interior_key_and_repeat() {
+        for n in 3..=32 {
+            let t = Timing {
+                fps: n,
+                seconds: 1.,
+            };
+            let repeats = Repeats {
+                ping_pong: true,
+                count: 3,
+            };
+            let mut e = TimelineEditor {
+                repeats,
+                ..Default::default()
+            };
+            for base in [0, repeats.cycle(t), 2 * repeats.cycle(t)] {
+                e.display_output(t, base + n);
+                for i in 1..t.last_frame() {
+                    e.seek_cinema(t.position(i), t);
+                    assert_eq!(e.output_frame(t), base + repeats.cycle(t) - i);
+                    assert_eq!(e.preview_position(t), t.position(i));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_keys;
+
+#[cfg(test)]
+include!("timeline_editor/audit_keys.rs");

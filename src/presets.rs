@@ -9,7 +9,22 @@ use std::path::{Path, PathBuf};
 const MAX_PRESET_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraMove {
+    #[serde(default)]
+    pub colour_speed: Option<f32>,
+    pub start: Option<crate::project::SavedView>,
+    pub end: Option<crate::project::SavedView>,
+    pub zoom_change: f64,
+    pub smooth: bool,
+    pub focal: bool,
+    pub ping_pong: bool,
+    pub repeats: u32,
+    pub blend: u32,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserPreset {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_move: Option<CameraMove>,
     pub name: String,
     pub real: String,
     pub imaginary: String,
@@ -28,12 +43,14 @@ pub struct UserPreset {
 impl UserPreset {
     pub fn view(&self) -> Result<View, String> {
         if self.name.trim().is_empty()
-            || self.name.len() > 80
+            || self.name.chars().count() > 80
             || !self.zoom.is_finite()
             || !(0.0..=MAX_ZOOM).contains(&self.zoom)
             || !(32..=500_000).contains(&self.iterations)
             || !(1..=8).contains(&self.samples)
             || !(0.25..=2.0).contains(&self.quality)
+            || !self.colours.camera.valid()
+            || !self.colours.effects.valid()
             || !(0.0..=1.0).contains(&self.colours.phase)
             || !(0.1..=4.0).contains(&self.colours.density)
             || !(0.0..=2.0).contains(&self.colours.brightness)
@@ -41,6 +58,28 @@ impl UserPreset {
             || !(2..=8).contains(&self.colours.custom.len())
         {
             return Err("Preset contains invalid settings.".into());
+        }
+        if let Some(m) = &self.camera_move {
+            if m.colour_speed.is_some_and(|v| !(-1.0..=1.0).contains(&v)) {
+                return Err("Invalid palette speed".into());
+            }
+            let t = self
+                .timeline
+                .as_ref()
+                .ok_or("Camera move needs timing")?
+                .timing();
+            if !t.is_valid()
+                || !(-200.0..=200.).contains(&m.zoom_change)
+                || !(1..=crate::timeline::MAX_REPEATS).contains(&m.repeats)
+                || m.blend > t.last_frame()
+            {
+                return Err("Invalid preset camera move".into());
+            }
+            for v in m.start.iter().chain(&m.end) {
+                if v.view()?.zoom > MAX_FORMULA_ZOOM && self.formula.is_some() {
+                    return Err("Camera capture exceeds custom formula limit".into());
+                }
+            }
         }
         if let Some(mut formula) = self.formula.clone() {
             if self.zoom > MAX_FORMULA_ZOOM {
@@ -57,8 +96,10 @@ impl UserPreset {
                 }
                 timeline.tracks.validate(&formula.parameters)?;
             }
-        } else if self.timeline.is_some() {
-            return Err("A formula timeline requires a formula.".into());
+        } else if let Some(t) = &self.timeline
+            && (!t.tracks.is_empty() || !t.timing().is_valid())
+        {
+            return Err("Invalid preset timing or formula tracks without a formula.".into());
         }
         let re = Fixed::parse(&self.real).map_err(str::to_owned)?;
         let im = Fixed::parse(&self.imaginary).map_err(str::to_owned)?;
@@ -66,6 +107,7 @@ impl UserPreset {
             return Err("Preset coordinates are outside the supported range.".into());
         }
         Ok(View {
+            lens: Default::default(),
             re,
             im,
             zoom: self.zoom,
@@ -81,11 +123,19 @@ pub fn preset_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
     }
-    .map(|p| p.join("Mandelbrot Studio").join("presets.json"))
+    .map(|p| p.join("Mandelbrot Studio").join("presets-v2.json"))
 }
 
 pub fn load(path: &Path) -> Result<Vec<UserPreset>, String> {
-    if !path.exists() {
+    // Bootstrap the new library once from the legacy location. The first edit
+    // writes only to the versioned file, so old releases cannot strip new fields.
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        if path
+            .file_name()
+            .is_some_and(|name| name == "presets-v2.json")
+        {
+            return load(&path.with_file_name("presets.json"));
+        }
         return Ok(Vec::new());
     }
     let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
@@ -180,13 +230,14 @@ mod tests {
     #[test]
     fn saves_and_replaces_named_presets_without_losing_precision() {
         let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("presets.json");
+        let path = folder.path().join("presets-v2.json");
         let colours = ColourSettings {
             palette: crate::fractal::Palette::Custom,
             custom: vec![[3, 4, 5], [240, 20, 100]],
             ..Default::default()
         };
         let preset = UserPreset {
+            camera_move: None,
             name: "Deep view".into(),
             real: "-1.00000000000000000000000000000000000000000000000000000000000000001".into(),
             imaginary: "0".into(),

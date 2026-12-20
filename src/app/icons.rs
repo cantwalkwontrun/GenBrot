@@ -4,6 +4,8 @@ use eframe::egui::{self, Rect, Response, Stroke, StrokeKind, Ui, vec2};
 pub(super) enum Icon {
     Sidebar { left: bool, expanded: bool },
     Pin(bool),
+    Die,
+    Lock(bool),
     Save,
 }
 
@@ -26,6 +28,9 @@ impl Icon {
                 left: false,
                 expanded: false,
             } => "Show colour and detail",
+            Self::Die => "Randomise this setting, even when locked",
+            Self::Lock(true) => "Unlock for group randomisation",
+            Self::Lock(false) => "Keep this setting during group randomisation",
             Self::Pin(true) => "Unpin variation",
             Self::Pin(false) => "Pin variation",
             Self::Save => "Save to My saved presets",
@@ -39,7 +44,7 @@ impl Icon {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), self.label())
         });
-        let active = matches!(self, Self::Pin(true));
+        let active = matches!(self, Self::Pin(true) | Self::Lock(true));
         let visuals = ui.visuals();
         let accent = visuals.hyperlink_color;
         let colour = if active { visuals.panel_fill } else { accent };
@@ -80,6 +85,37 @@ impl Icon {
                 for x in [-3.5, 3.5] {
                     path(&[(x - dx, -5.5), (x + dx, 0.), (x - dx, 5.5)]);
                 }
+            }
+            Self::Die => {
+                painter.rect_stroke(
+                    Rect::from_center_size(centre, vec2(14., 14.)),
+                    3,
+                    line,
+                    StrokeKind::Inside,
+                );
+                for (x, y) in [(-3., -3.), (3., -3.), (0., 0.), (-3., 3.), (3., 3.)] {
+                    painter.circle_filled(point(x, y), 1.15, colour);
+                }
+            }
+            Self::Lock(locked) => {
+                painter.rect_filled(
+                    Rect::from_center_size(point(0., 3.), vec2(12., 9.)),
+                    2,
+                    colour,
+                );
+                path(&[
+                    (-3.5, 0.),
+                    (-3.5, -4.),
+                    (-2., -6.),
+                    (2., -6.),
+                    (3.5, -4.),
+                    (3.5, if locked { 0. } else { -3. }),
+                ]);
+                painter.circle_filled(
+                    point(0., 3.),
+                    1.4,
+                    if active { accent } else { visuals.window_fill },
+                );
             }
             Self::Pin(pinned) => {
                 let head = [

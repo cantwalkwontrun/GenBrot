@@ -1,6 +1,6 @@
 //! Read autosaves off the UI thread. Never load their FFmpeg path or modify the originals.
 use super::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const PAGE: usize = 8;
 struct Item {
@@ -67,8 +67,59 @@ fn timestamp(time: SystemTime) -> String {
     )
 }
 
-fn thumbnail(path: &Path, generation: &AtomicU64) -> Result<egui::ColorImage, String> {
-    let mut project = Project::read(path)?;
+fn thumbnail(mut project: Project, generation: &AtomicU64) -> Result<egui::ColorImage, String> {
+    if project.timeline_preview {
+        let live = project.scene.view()?;
+        let start = project
+            .camera_start
+            .get_or_insert_with(|| SavedView::from(&live))
+            .view()?;
+        if project.camera_end.is_none() {
+            let mut end = start;
+            end.zoom = (end.zoom + project.video.zoom_change).clamp(
+                0.,
+                if project.custom_formula {
+                    MAX_FORMULA_ZOOM
+                } else {
+                    MAX_ZOOM
+                },
+            );
+            project.camera_end = Some(SavedView::from(&end));
+        }
+        let q = project.checkpoint_request()?;
+        let frame = q.timing().frame(project.playhead);
+        let aspect = q.options.width as f64 / q.options.height as f64;
+        let w = (72. * aspect).round().clamp(1., 128.) as usize;
+        let h = (128. / aspect).round().clamp(1., 72.) as usize;
+        let render = |at| -> Result<Vec<u8>, String> {
+            let mut job = q.frame_request(at);
+            job.camera_aspect = Some(aspect);
+            job.width = w;
+            job.height = h;
+            job.samples = 1;
+            job.max_iterations = if project.video_follow_live {
+                project.scene.iterations
+            } else {
+                q.options.iterations
+            }
+            .min(384);
+            job.check_precision()?;
+            let image =
+                fractal::render_on(Backend::Cpu, &job, generation, true).ok_or("Unavailable")?;
+            Ok(fractal::colourise(&image, &q.frame_colours(at)))
+        };
+        let sample = q.options.sample(frame);
+        let mut pixels = render(sample.position)?;
+        let blend = sample.blend;
+        if sample.transition() {
+            video::blend(
+                &mut pixels,
+                &render(crate::timeline::Position::START)?,
+                blend,
+            );
+        }
+        return Ok(egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels));
+    }
     let formula = if project.custom_formula {
         let program = project.formula_draft.compile()?;
         Some(project.formula_draft.snapshot(&program))
@@ -76,7 +127,10 @@ fn thumbnail(path: &Path, generation: &AtomicU64) -> Result<egui::ColorImage, St
         None
     };
     let job = RenderRequest {
-        view: project.scene.view()?,
+        view: project
+            .scene
+            .view()?
+            .with_camera(&project.scene.colours.camera),
         formula,
         generation: 1,
         width: 128,
@@ -134,14 +188,20 @@ impl Browser {
                 }
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                 let name = stem.rsplitn(3, '-').nth(2).unwrap_or(&stem).to_owned();
-                let thumbnail = thumbnail(&path, &stop).map(|image| {
-                    ctx.load_texture("Recovery preview", image, TextureOptions::LINEAR)
-                });
+                let mut modified = timestamp(modified);
+                let thumbnail = Project::read(&path)
+                    .and_then(|project| {
+                        modified.push_str(&format!(" · Format {}", project.version));
+                        thumbnail(project, &stop)
+                    })
+                    .map(|image| {
+                        ctx.load_texture("Recovery preview", image, TextureOptions::LINEAR)
+                    });
                 if send
                     .send(Ok(Item {
                         path,
                         name,
-                        modified: timestamp(modified),
+                        modified,
                         thumbnail,
                     }))
                     .is_err()
@@ -287,4 +347,19 @@ fn autosave_browser_lists_newest_thumbnails_and_opens_a_copy() {
     assert!(app.project_files.path.is_none());
     assert!(app.project_files.is_dirty(&app.project_snapshot()));
     assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn timeline_thumbnail_uses_playhead_camera_and_loop_blend() {
+    let mut studio = Studio::with_context(&egui::Context::default());
+    studio.timeline.preview = true;
+    studio.video_options.zoom_change = 3.;
+    studio.video_options.colour_speed = 0.;
+    let mut p = studio.project_snapshot();
+    let render = |project: Project| thumbnail(project, &AtomicU64::new(1)).unwrap();
+    let first = render(p.clone());
+    p.playhead = crate::timeline::Position::END;
+    assert!(first != render(p.clone()));
+    p.video.blend_frames = 2;
+    assert!(first == render(p));
 }

@@ -10,6 +10,9 @@ pub const SAMPLE_BYTES: usize = 1536 << 20;
 pub const STRIP_BYTES: usize = 64 << 20;
 static POOL: Pool = Pool::new(SAMPLE_BYTES);
 
+pub fn sample_usage() -> usize {
+    SAMPLE_BYTES - *POOL.available.lock().unwrap()
+}
 struct Pool {
     available: Mutex<usize>,
     released: Condvar,

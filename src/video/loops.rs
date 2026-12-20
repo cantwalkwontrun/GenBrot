@@ -1,7 +1,39 @@
 use super::VideoOptions;
 use crate::timeline::MAX_SECONDS;
 
+#[derive(Clone, Copy)]
+pub struct FrameSample {
+    pub source: u32,
+    pub position: crate::timeline::Position,
+    pub blend: f32,
+}
+impl FrameSample {
+    pub fn transition(self) -> bool {
+        self.blend > 0. && self.blend < 1.
+    }
+}
 impl VideoOptions {
+    pub fn sample(&self, index: u32) -> FrameSample {
+        let timing = self.timing();
+        let source = self.repeats().source(timing, index);
+        let blend = self.blend_weight(source);
+        let position = timing.position(if blend == 1. { 0 } else { source });
+        FrameSample {
+            source,
+            position,
+            blend,
+        }
+    }
+    pub fn stretch_target(&self, seconds: f64) -> Self {
+        let mut next = self.clone();
+        if seconds > self.output_seconds() {
+            next.fit_duration(seconds);
+            if next.output_seconds() <= self.output_seconds() {
+                next.set_forward_frames(self.timing().frames() + 1);
+            }
+        }
+        next
+    }
     pub fn set_forward_frames(&mut self, frames: u32) {
         let frames = frames.clamp(1, self.fps * MAX_SECONDS);
         self.seconds = f64::from(frames) / f64::from(self.fps);
@@ -26,6 +58,20 @@ impl VideoOptions {
             0
         } else {
             self.blend_frames.min(self.timing().last_frame())
+        }
+    }
+
+    pub fn blend_summary(&self) -> Option<String> {
+        let n = self.active_blend();
+        let last = self.timing().frames();
+        match n {
+            0 => None,
+            1 => Some(format!("Frame {last} is replaced by frame 1 on each play.")),
+            _ => Some(format!(
+                "Frames {}–{} fade towards frame 1. Frame {last} is replaced by frame 1 on each play.",
+                last - n + 1,
+                last - 1
+            )),
         }
     }
 

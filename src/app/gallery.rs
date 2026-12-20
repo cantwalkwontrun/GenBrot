@@ -20,6 +20,7 @@ const GALLERY_HEIGHT: f32 = (HEIGHT as f32 + CAPTION) * ROWS as f32 + 2. * GAP +
 
 #[derive(Clone)]
 pub(super) struct Scene {
+    pub timing: crate::timeline::Timing,
     pub formula: FormulaSettings,
     pub view: View,
     pub colours: ColourSettings,
@@ -116,6 +117,7 @@ enum ResultItem {
 pub(super) struct Gallery {
     pub open: bool,
     pub status: String,
+    pub action_status: String,
     seed: u32,
     strength: f64,
     base: Option<Scene>,
@@ -130,6 +132,7 @@ impl Default for Gallery {
         Self {
             open: false,
             status: String::new(),
+            action_status: String::new(),
             seed: 1234,
             strength: 0.20,
             base: None,
@@ -157,6 +160,7 @@ impl Gallery {
         let Some(base) = self.base.clone() else {
             return;
         };
+        self.action_status.clear();
         self.tiles.retain(|tile| tile.pinned);
         self.first_column = 0;
         let generation = self.current.fetch_add(1, Ordering::Relaxed) + 1;
@@ -179,7 +183,11 @@ impl Gallery {
                         let job = RenderRequest {
                             camera_aspect: None,
                             generation,
-                            view: choice.scene.view.clone(),
+                            view: choice
+                                .scene
+                                .view
+                                .clone()
+                                .with_camera(&choice.scene.colours.camera),
                             formula: Some(formula.snapshot(&program)),
                             width: WIDTH,
                             height: HEIGHT,
@@ -274,10 +282,13 @@ impl Gallery {
                     );
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Generate").clicked() {
+                    let generate = ui.button("Generate").clicked();
+                    if generate && self.base.is_some() {
                         self.generate(ctx, backend);
                     }
-                    if ui.button("Use live formula as base").clicked() {
+                    if ui.button("Use live formula as base").clicked()
+                        || (generate && self.base.is_none())
+                    {
                         match live() {
                             Ok(scene) => self.start(ctx, scene, backend),
                             Err(error) => self.status = error,
@@ -310,10 +321,15 @@ impl Gallery {
                         });
                     }
                 });
-                let hint = if self.status.is_empty() {
+                let combined = [self.action_status.as_str(), self.status.as_str()]
+                    .into_iter()
+                    .filter(|m| !m.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let hint = if combined.is_empty() {
                     "Click a variation to apply it. Pin to keep it or save it as a preset."
                 } else {
-                    &self.status
+                    &combined
                 };
                 ui.add(egui::Label::new(egui::RichText::new(hint).small()).truncate())
                     .on_hover_text(hint);
@@ -395,7 +411,7 @@ fn choices(mut base: Scene, seed: u32, strength: f64) -> Result<Vec<Choice>, Str
         .collect())
 }
 
-fn random_unit(state: &mut u64) -> f64 {
+pub(super) fn random_unit(state: &mut u64) -> f64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut mixed = *state;
     mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -419,11 +435,33 @@ mod tests {
     }
 
     #[test]
+    fn completing_generation_keeps_action_errors() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ResultItem::Finished(Ok(()))).unwrap();
+        let mut gallery = Gallery {
+            open: true,
+            receiver: Some(rx),
+            action_status: "Preset could not be saved".into(),
+            ..Default::default()
+        };
+        crate::app::headless(&ctx, Default::default(), |_| {
+            gallery.show(&ctx, Backend::Cpu, || Err("Invalid formula".into()));
+        });
+        assert!(gallery.receiver.is_none());
+        assert_eq!(gallery.action_status, "Preset could not be saved");
+    }
+
+    #[test]
     fn gallery_uses_three_rows_and_routes_clicks_independently() {
         let ctx = egui::Context::default();
         crate::app::configure_style(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(850., 600.));
         let scene = Scene {
+            timing: crate::timeline::Timing {
+                fps: 30,
+                seconds: 5.,
+            },
             formula: crate::formula::JULIA.settings(),
             view: View::default(),
             colours: ColourSettings::default(),
@@ -526,6 +564,10 @@ mod tests {
     #[test]
     fn seed_reproduces_parameters_and_new_seed_changes_them() {
         let base = Scene {
+            timing: crate::timeline::Timing {
+                fps: 30,
+                seconds: 5.,
+            },
             formula: crate::formula::JULIA.settings(),
             view: View::default(),
             colours: ColourSettings::default(),
@@ -539,5 +581,65 @@ mod tests {
         };
         assert_eq!(values(42), values(42));
         assert_ne!(values(42), values(43));
+    }
+}
+
+#[cfg(test)]
+mod preview5_gallery {
+    use super::*;
+    use crate::app::Studio;
+
+    #[test]
+    fn gallery_keeps_the_compatible_capture_when_only_one_is_too_deep() {
+        for deep_start in [true, false] {
+            let mut s = Studio::with_context(&egui::Context::default());
+            let tile = choices(s.gallery_scene().unwrap(), 1, 0.2)
+                .unwrap()
+                .remove(0);
+            s.video_start = Some(View {
+                zoom: if deep_start { 113. } else { 3. },
+                ..View::default()
+            });
+            s.video_end = Some(View {
+                zoom: if deep_start { 3. } else { 113. },
+                ..View::default()
+            });
+            s.colours.camera.axes[0] = 54.;
+            s.apply_gallery_choice(tile);
+            assert_eq!(s.colours.camera.axes[0], 54.);
+            assert!(
+                s.video_request(s.formula.active().unwrap())
+                    .camera_within_formula_limit()
+            );
+            assert_eq!(
+                s.video_start.as_ref().map(|v| v.zoom),
+                (!deep_start).then_some(3.)
+            );
+            assert_eq!(
+                s.video_end.as_ref().map(|v| v.zoom),
+                deep_start.then_some(3.)
+            );
+        }
+    }
+
+    #[test]
+    fn saved_pinned_variation_keeps_original_animated_camera_timing() {
+        let mut s = Studio::with_context(&egui::Context::default());
+        let d = tempfile::tempdir().unwrap();
+        s.preset_store = Some(d.path().join("audit.json"));
+        s.colours.camera.animate = true;
+        s.video_options.fps = 30;
+        s.video_options.seconds = 5.;
+        let tile = choices(s.gallery_scene().unwrap(), 1, 0.2)
+            .unwrap()
+            .remove(0);
+        s.colours.camera.animate = false;
+        s.video_options.fps = 60;
+        s.video_options.seconds = 12.;
+        s.save_gallery_choice(tile);
+        let p = s.user_presets.last().unwrap();
+        assert!(p.colours.camera.animate);
+        let t = p.timeline.as_ref().unwrap();
+        assert_eq!((t.fps, t.seconds), (30, 5.));
     }
 }

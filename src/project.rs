@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,6 +33,7 @@ impl From<&View> for SavedView {
 impl SavedView {
     pub fn view(&self) -> Result<View, String> {
         let view = View {
+            lens: Default::default(),
             re: Fixed::parse(&self.real)?,
             im: Fixed::parse(&self.imaginary)?,
             zoom: self.zoom,
@@ -49,13 +50,17 @@ impl SavedView {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
-    version: u32,
+    pub(crate) version: u32,
     pub scene: UserPreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinate_draft: Option<[String; 2]>,
     // Undo-only state. Treat drafts from disk conservatively.
     #[serde(skip)]
     pub draft_conflict: Option<bool>,
+    #[serde(skip)]
+    pub pan_links: Option<[bool; 2]>,
+    #[serde(skip)]
+    pub pan_centre: Option<(Fixed, Fixed)>,
     #[serde(skip)]
     pub inactive: std::collections::VecDeque<crate::formula::Parameter>,
     pub formula_draft: FormulaSettings,
@@ -84,6 +89,8 @@ impl Project {
             scene,
             coordinate_draft: None,
             draft_conflict: None,
+            pan_links: None,
+            pan_centre: None,
             inactive: Default::default(),
             formula_draft,
             custom_formula: false,
@@ -131,7 +138,7 @@ impl Project {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.version != VERSION {
+        if !(1..=VERSION).contains(&self.version) {
             return Err(format!(
                 "Project format version {} is unsupported.",
                 self.version
@@ -191,7 +198,9 @@ impl Project {
 
     fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
-        serde_json::to_vec_pretty(self).map_err(|error| error.to_string())
+        let mut upgraded = self.clone();
+        upgraded.version = VERSION;
+        serde_json::to_vec_pretty(&upgraded).map_err(|error| error.to_string())
     }
 
     // Internal checkpoint writer. Interactive saves must go through save_checked.
@@ -208,8 +217,23 @@ impl Project {
         }
         let data = self.encode()?;
         // Keep the lock separate from the file being atomically replaced.
-        let mut lock_path = path.as_os_str().to_owned();
-        lock_path.push(".lock");
+        let name = path
+            .file_name()
+            .ok_or("Invalid project filename")?
+            .to_string_lossy();
+        let units = if cfg!(windows) {
+            name.encode_utf16().count()
+        } else {
+            name.len()
+        };
+        let lock_path = if units > 250 {
+            let id = crc32fast::hash(name.to_uppercase().as_bytes());
+            path.with_file_name(format!(".genbrot-{id:08x}.lock"))
+        } else {
+            let mut lock = path.as_os_str().to_owned();
+            lock.push(".lock");
+            PathBuf::from(lock)
+        };
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -251,15 +275,23 @@ pub fn is_checkpoint(path: &Path) -> bool {
             .parent()
             .and_then(Path::extension)
             .is_some_and(|ext| ext.eq_ignore_ascii_case("frames"));
-        if name.eq_ignore_ascii_case("resume.mandelbrot") {
-            frames
-        } else {
-            frames
-                && (name.eq_ignore_ascii_case("settings.json")
-                    || name.eq_ignore_ascii_case("render.lock"))
-        }
+        let name = name.to_ascii_lowercase();
+        frames
+            && (matches!(
+                name.as_str(),
+                "resume.mandelbrot" | "settings.json" | "render.lock"
+            ) || (name.starts_with("frame-")
+                && (name.ends_with(".png") || name.ends_with(".crc")))
+                || (name.starts_with("resume-original-") && name.ends_with(".bak")))
     };
-    reserved(path) || path.canonicalize().is_ok_and(|p| reserved(&p))
+    reserved(path)
+        || path.canonicalize().is_ok_and(|p| reserved(&p))
+        || path
+            .parent()
+            .zip(path.file_name())
+            .is_some_and(|(parent, name)| {
+                parent.canonicalize().is_ok_and(|p| reserved(&p.join(name)))
+            })
 }
 
 pub fn recovery_path() -> Option<PathBuf> {
@@ -285,6 +317,14 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    // tempfile uses MoveFileExW for publication. Resolve the existing
+    // directory to Windows' extended path form before adding the new name.
+    #[cfg(windows)]
+    let absolute = parent.canonicalize().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let parent = absolute.as_path();
+    #[cfg(windows)]
+    let path = parent.join(path.file_name().ok_or("Missing project filename")?);
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     file.write_all(data).map_err(|error| error.to_string())?;
     file.as_file()

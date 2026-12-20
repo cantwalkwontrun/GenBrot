@@ -39,6 +39,16 @@ impl Settings {
     }
 }
 
+// Fixed resolution prioritises spatial detail. Keep the requested sample
+// count for strip-based PNG and video exports.
+pub(super) fn fitting_samples(w: usize, h: usize, wanted: usize, blend: bool) -> usize {
+    let per_sample = w.max(1) * h.max(1) * 4 * if blend { 2 } else { 1 };
+    (1..=wanted)
+        .rev()
+        .find(|n| n * n <= (384 << 20) / per_sample)
+        .unwrap_or(1)
+}
+
 // Allow 384 MiB of samples per live job, including both sides of a crossfade.
 // The colour worker may still be consuming the previous generation.
 pub(super) fn preview_size(
@@ -54,10 +64,14 @@ pub(super) fn preview_size(
     let scale = (side as f32 / width.max(height))
         .min((pixels as f32 / (width * height)).sqrt())
         .min(1.);
-    (
-        (width * scale).round().max(1.) as usize,
-        (height * scale).round().max(1.) as usize,
-    )
+    let mut x = (width * scale).round().max(1.) as usize;
+    let mut y = (height * scale).round().max(1.) as usize;
+    if x >= y {
+        x = x.min(pixels / y);
+    } else {
+        y = y.min(pixels / x);
+    }
+    (x, y)
 }
 
 pub(super) fn diagnostics(
@@ -173,8 +187,7 @@ impl Crop {
             );
         }
         let span = view.span();
-        let dx = self.x * span;
-        let dy = self.y * span;
+        let [dx, dy] = view.lens.map(self.x * span, self.y * span);
         if (view.re.to_f64() + dx).abs() >= 1_000_000.
             || (view.im.to_f64() + dy).abs() >= 1_000_000.
         {
@@ -239,6 +252,21 @@ impl Studio {
                 .clicked();
             ui.separator();
             ui.strong("High-resolution PNG");
+            if ui
+                .selectable_label(
+                    self.still.edge == 7680
+                        && FORMATS[self.still.format].1 == [16, 9]
+                        && !self.still.portrait,
+                    "8K UHD · 7680 × 4320",
+                )
+                .on_hover_text("Use a centred 16∶9 crop. Adjust the alignment below.")
+                .clicked()
+            {
+                self.still.edge = 7680;
+                self.still.format = FORMATS.iter().position(|f| f.1 == [16, 9]).unwrap();
+                self.still.portrait = false;
+                self.still.alignment = 0.5;
+            }
             ui.label("Longest side in pixels");
             ui.horizontal(|ui| {
                 for (label, edge) in [("4K", 3840), ("8K", 7680), ("12K", 11520), ("16K", 15360)] {
@@ -252,7 +280,7 @@ impl Studio {
                     self.video_options.height as usize,
                 ]
             } else {
-                frame.size
+                self.canvas_size.unwrap_or(frame.size)
             };
             ui.label("Print aspect ratio");
             for row in [&[0, 1, 5][..], &[2, 3, 4, 6][..]] {
@@ -427,7 +455,7 @@ fn render_png(
                      palette: &ColourSettings|
          -> Result<Vec<u8>, String> {
             let image = renderer.render(start..end, false).ok_or("Cancelled")?;
-            Ok(fractal::colourise(&image, palette))
+            Ok(fractal::colourise_rows(&image, palette, start, req.height))
         };
         let mut rgba = strip(&main, colours)?;
         if let Some((first, weight)) = &blend {
@@ -451,6 +479,8 @@ mod tests {
 
     fn job(backend: Backend) -> RenderJob {
         RenderJob {
+            tiles: None,
+            coarse_pass: false,
             backend,
             fade: None,
             request: RenderRequest {
@@ -471,6 +501,9 @@ mod tests {
         assert_eq!(dimensions([1920, 1080], 15360), [15360, 8640]);
         assert_eq!(dimensions([500, 1000], 16384), [8192, 16384]);
         assert_eq!(preview_size(7680., 4320., 8192, 1, false), (7680, 4320));
+        assert_eq!(fitting_samples(7680, 4320, 8, true), 1);
+        assert_eq!(fitting_samples(3840, 2160, 8, false), 3);
+        assert_eq!(fitting_samples(3840, 2160, 2, true), 2);
         assert_eq!(preview_size(3840., 2160., 2048, 1, false), (2048, 1152));
         let (w, h) = preview_size(7680., 4320., 8192, 8, true);
         assert!(w * h * 64 * 8 <= 385 << 20);
@@ -512,12 +545,28 @@ mod tests {
         assert!(crop.apply(&mut view, true).is_err());
     }
 
+    #[test]
+    fn rotated_print_crop_keeps_the_selected_centre() {
+        let mut c = crate::cinema::Camera::default();
+        c.axes[0] = 90.;
+        let mut view = View::default().with_camera(&c);
+        Crop::new([200, 100], [100, 100], 0.)
+            .apply(&mut view, false)
+            .unwrap();
+        assert!((view.re.to_f64() + 0.5).abs() < 1e-12);
+        assert!((view.im.to_f64() + view.span() * 0.5).abs() < 1e-12);
+    }
     fn check_tiles(backend: Backend) {
         let mut job = job(backend);
         let mut first = View::default();
         first.zoom_at(0.25, 0., 0.);
         job.fade = Some((first, None, 0.4));
-        let colours = ColourSettings::default();
+        let mut colours = ColourSettings::default();
+        colours.camera.axes[..3].copy_from_slice(&[23., -19., 1.2]);
+        job.request.view.lens = colours.camera.lens(None);
+        colours.effects.enabled = true;
+        colours.effects.levels.fill(0.47);
+        colours.effects.frame = 11;
         let other = ColourSettings {
             phase: 0.33,
             ..colours.clone()
@@ -599,7 +648,7 @@ mod tests {
                 8,
                 options.blend_weight(options.timing().last_frame()) > 0.
             ),
-            (1672, 941)
+            (1671, 941)
         );
     }
 }

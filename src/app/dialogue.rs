@@ -22,26 +22,57 @@ pub(super) enum Decision {
 }
 
 pub(super) fn brand_icon(ui: &mut egui::Ui, side: f32) -> egui::Response {
-    let id = egui::Id::unique("genbrot-brand");
-    let icon = ui
+    brand_image(ui, side, false)
+}
+
+pub(super) fn brand_image(ui: &mut egui::Ui, height: f32, wordmark: bool) -> egui::Response {
+    let large = height * ui.ctx().pixels_per_point() > 56.;
+    let id = egui::Id::unique(("genbrot-silk", wordmark, large));
+    let texture = ui
         .ctx()
         .data_mut(|d| d.get_temp::<TextureHandle>(id))
         .unwrap_or_else(|| {
-            let data = super::brand_icon_data();
+            let bytes: &[u8] = match (wordmark, large) {
+                (true, true) => include_bytes!("../../assets/genbrot-about.png"),
+                (true, false) => include_bytes!("../../assets/genbrot-logo.png"),
+                (false, true) => include_bytes!("../../assets/genbrot.png"),
+                (false, false) => include_bytes!("../../assets/genbrot-ui.png"),
+            };
+            let data = eframe::icon_data::from_png_bytes(bytes).expect("embedded Silk artwork");
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [data.width as usize, data.height as usize],
                 &data.rgba,
             );
             let texture = ui
                 .ctx()
-                .load_texture("GenBrot", image, TextureOptions::NEAREST);
+                .load_texture("GenBrot Silk", image, TextureOptions::LINEAR);
             ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
             texture
         });
-    ui.image((icon.id(), Vec2::splat(side)))
+    let size = texture.resolution_vec2();
+    ui.add(egui::Image::new((texture.id(), size * (height / size.y))).alt_text("GenBrot"))
 }
 
 impl Studio {
+    pub(super) fn show_about(&mut self, ctx: &egui::Context) {
+        let modal = self.themed_modal(ctx, "about-genbrot").show(ctx, |ui| {
+            ui.set_width(314.);
+            ui.vertical_centered(|ui| {
+                brand_image(ui, 84., true);
+                ui.label(concat!("GenBrot v", env!("CARGO_PKG_VERSION")));
+                ui.small("Fractal explorer and animation studio");
+                ui.add_space(12.);
+                ui.small("02A Silk · MIT licence");
+                ui.add_space(10.);
+                ui.button("Close").clicked()
+            })
+            .inner
+        });
+        if modal.inner || modal.should_close() {
+            self.about_open = false;
+        }
+    }
+
     pub(super) fn handle_close(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) || self.closing {
             return;

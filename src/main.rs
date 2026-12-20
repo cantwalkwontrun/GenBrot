@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod cinema;
 mod fixed;
 mod formula;
 mod fractal;
@@ -45,9 +46,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return compare_renderers();
     }
     if args.get(1).is_some_and(|arg| arg == "--render-sample") {
-        let path = args
-            .get(2)
-            .ok_or("usage: --render-sample OUTPUT.png [deep|julia] [iterations] [width] [gpu]")?;
+        let path = args.get(2).ok_or(
+            "usage: --render-sample OUTPUT.png [deep|julia] [iterations] [width] [gpu] [16x9]",
+        )?;
         let path = std::path::Path::new(path);
         if !path
             .extension()
@@ -55,6 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || path.try_exists()?
         {
             return Err("Choose a new .png filename for the sample.".into());
+        }
+        if project::is_checkpoint(path) {
+            return Err("Choose a path outside the video checkpoints.".into());
         }
         let deep = args.get(3).is_some_and(|arg| arg.starts_with("deep"));
         let julia = args.get(3).is_some_and(|arg| arg == "julia");
@@ -93,7 +97,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !(1..=7680).contains(&width) || !(1..=500_000).contains(&iterations) {
             return Err("Sample width must be 1–7680 and iterations must be 1–500000.".into());
         }
-        let height = if deep {
+        let height = if args.get(7).is_some_and(|arg| arg == "16x9") {
+            (width * 9 / 16).max(1)
+        } else if deep {
             (width * 3 / 4).max(1)
         } else {
             (width * 7 / 11).max(1)
@@ -126,6 +132,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
+        let path = video::publication_path(path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(parent);
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         encode_png(
             file.as_file_mut(),
@@ -162,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let output = args
             .get(2)
-            .ok_or("usage: --export-test OUTPUT.mp4 [zoom|nvidia|formula] [gpu] [checkpoints] [repeat] [ping-pong] [blend] [draft|estimate]")?;
+            .ok_or("usage: --export-test OUTPUT.mp4 [zoom|nvidia|hevc|formula] [gpu] [checkpoints] [repeat] [ping-pong] [blend] [draft|estimate] [8k]")?;
         let mode = args.get(3).map(String::as_str).unwrap_or("colour");
         let flag = |name| args.iter().skip(4).any(|arg| arg == name);
         let draft = flag("draft");
@@ -189,8 +200,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (View::default(), None)
         };
         let options = video::VideoOptions {
-            width: if draft { 1920 } else { 320 },
-            height: if draft { 1080 } else { 180 },
+            width: if flag("8k") {
+                7680
+            } else if draft {
+                1920
+            } else {
+                320
+            },
+            height: if flag("8k") {
+                4320
+            } else if draft {
+                1080
+            } else {
+                180
+            },
+            encoding_speed: if flag("8k") { 1 } else { 3 },
             fps: if draft { 30 } else { 8 },
             seconds: 1.0,
             iterations: 128,
@@ -201,7 +225,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             colour_speed: if mode == "formula" { 0.0 } else { 0.04 },
             output: output.clone(),
             samples: if mode == "ssaa" { 8 } else { 1 },
-            encoder: if mode == "nvidia" {
+            encoder: if mode == "hevc" {
+                video::Encoder::Hevc
+            } else if mode == "nvidia" {
                 video::Encoder::Nvidia
             } else {
                 video::Encoder::Software
@@ -209,7 +235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         };
         let mut end = start.clone();
-        if mode == "zoom" {
+        if matches!(mode, "zoom" | "hevc" | "nvidia") {
             end.zoom += 0.7;
             end.translate(0.15, 0.05);
         }
@@ -230,6 +256,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             request.make_draft()?;
         }
         let control = std::sync::Arc::new(video::VideoControl::new());
+        if flag("preflight") {
+            let check = video::Preflight::check(&request, &control)?;
+            if let Some(reason) = check.fallback {
+                eprintln!("Using software H.264 fallback. {reason}");
+                request.options.use_software_fallback();
+            }
+            if let Some(msg) = check.problem {
+                return Err(msg.into());
+            }
+        }
         if flag("estimate") {
             eprintln!("{}", video::estimate(&request, &control)?);
             return Ok(());
@@ -280,7 +316,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     eframe::run_native(
-        "GenBrot",
+        concat!("GenBrot ", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(move |cc| {
             if smoke {

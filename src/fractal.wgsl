@@ -1,6 +1,7 @@
 struct Config {
     shape: vec4<u32>, // width, height, samples per axis, iterations
     space: vec4<f32>, // centre real, centre imaginary, vertical span, squared escape radius
+    lens: vec4<f32>,
     chunk: vec4<u32>, // local start sample, number of samples, first image row, X correction bits
     params: array<vec4<f32>, 64>,
 }
@@ -100,6 +101,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let width = f32(cfg.shape.x);
     let height = f32(cfg.shape.y);
     let step = cfg.space.z / height;
-    let c = cfg.space.xy + vec2<f32>((x - width*0.5)*bitcast<f32>(cfg.chunk.w), height*0.5 - y)*step;
+    let offset = vec2<f32>((x - width*0.5)*bitcast<f32>(cfg.chunk.w), height*0.5 - y)*step;
+    let c = cfg.space.xy + vec2<f32>(dot(cfg.lens.xy, offset), dot(cfg.lens.zw, offset));
     values[gid.x] = escaped(c);
 }

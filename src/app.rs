@@ -1,4 +1,7 @@
 mod appearance;
+#[cfg(all(test, not(debug_assertions)))]
+mod benchmark_8k;
+mod cinema_controls;
 mod colour_worker;
 mod dialogue;
 use appearance::Appearance;
@@ -9,14 +12,18 @@ mod formula_generator;
 mod gallery;
 mod icons;
 mod library;
+mod motion;
 mod navigation;
 mod output;
+mod path_overlay;
+mod performance;
 mod project_files;
 mod queue;
 mod recovery;
 #[cfg(test)]
 mod regression;
 mod still;
+mod tiles;
 mod timeline_editor;
 
 use crate::fixed::Fixed;
@@ -47,6 +54,7 @@ pub fn brand_icon_data() -> egui::IconData {
 
 enum VideoEvent {
     Progress(video::ExportProgress),
+    Repair(u64, u64),
     Finished(Result<std::path::PathBuf, String>),
     Estimate(Result<String, String>),
     Checked(Result<Box<output::CheckedJob>, String>),
@@ -126,6 +134,7 @@ const UPSTREAM_ITERATIONS: [u32; 9] = [
 pub fn upstream_preset(index: usize) -> View {
     let (real, imaginary, size) = UPSTREAM_LOCATIONS[index];
     View {
+        lens: Default::default(),
         re: Fixed::parse(real).expect("valid upstream real coordinate"),
         im: Fixed::parse(imaginary).expect("valid upstream imaginary coordinate"),
         zoom: (BASE_SPAN / size).log10(),
@@ -141,6 +150,8 @@ pub fn deep_preset_two() -> View {
 
 #[derive(Clone)]
 struct RenderJob {
+    tiles: Option<tiles::Plan>,
+    coarse_pass: bool,
     backend: Backend,
     request: RenderRequest,
     fade: Option<(View, Option<Formula>, f32)>,
@@ -155,7 +166,11 @@ impl RenderJob {
         generation: &AtomicU64,
         preview: bool,
     ) -> Option<(Rendered, Fade)> {
-        let mut image = fractal::render_on(self.backend, request, generation, preview)?;
+        let mut image = if !preview && let Some(tiles) = &self.tiles {
+            tiles.render(self.backend, request, generation)?
+        } else {
+            fractal::render_on(self.backend, request, generation, preview)?
+        };
         let fade = if let Some((view, formula, weight)) = &self.fade {
             let first = RenderRequest {
                 view: view.clone(),
@@ -175,7 +190,15 @@ impl RenderJob {
     }
 }
 
+struct PanDrag {
+    horizontal: bool,
+    range: f64,
+    other: f64,
+    latch: Option<f64>,
+}
+
 pub struct Studio {
+    performance: performance::Performance,
     appearance: Appearance,
     appearance_saved: Appearance,
     appearance_retry: Option<Instant>,
@@ -188,14 +211,20 @@ pub struct Studio {
     fit_target: f64,
     view: View,
     project_files: ProjectFiles,
+    about_open: bool,
     prompt: Option<Prompt>,
     closing: bool,
     formula: FormulaEditor,
     gallery: Gallery,
-    pan_horizontal: f64,
-    pan_vertical: f64,
+    // The centre survives pointer release. Only an active slider gesture
+    // affects motion quality and freezes the slider's scale.
+    follow_path: bool,
+    linked_points: [bool; 2],
+    pan_centre: Option<(Fixed, Fixed)>,
+    pan_drag: Option<PanDrag>,
     iterations: u32,
     quality: f32,
+    preview_width: Option<usize>,
     backend: Backend,
     samples: usize,
     colours: ColourSettings,
@@ -211,6 +240,7 @@ pub struct Studio {
     coordinate_drag_sensitivity: f64,
     library: library::Browser,
     selected_colour_stop: usize,
+    include_move: bool,
     preset_name: String,
     user_presets: Vec<UserPreset>,
     selected_preset: Option<usize>,
@@ -221,11 +251,14 @@ pub struct Studio {
     video_follow_live: bool,
     video_start: Option<View>,
     video_end: Option<View>,
+    motion: motion::Panel,
     timeline: TimelineEditor,
     history: editing::History,
     mapping: Option<editing::Mapping>,
     requested_timeline_time: Option<f64>,
     rendered_timeline_time: Option<f64>,
+    requested_grid: Option<Timing>,
+    rendered_grid: Option<Timing>,
     displayed: Option<Arc<colour_worker::Frame>>,
     png_worker: Option<std::thread::JoinHandle<Result<std::path::PathBuf, String>>>,
     png_status: String,
@@ -238,10 +271,15 @@ pub struct Studio {
     active_video: Option<ActiveVideo>,
     checked: Option<Box<output::CheckedJob>>,
     inspect: output::Inspector,
+    tiles: tiles::CanvasTiles,
+    loupe: output::Loupe,
+    show_loupe: bool,
+    path_overlay: path_overlay::Overlay,
     status: String,
     texture: Option<TextureHandle>,
     rendered: Option<Arc<Rendered>>,
     colour_worker: colour_worker::ColourWorker,
+    canvas_size: Option<[usize; 2]>,
     render_size: (usize, usize),
     detail_size: (usize, usize),
     preview_info: String,
@@ -311,7 +349,9 @@ impl Studio {
                     } else {
                         1200
                     };
-                    if factor < 1.0 || job.samples > 1 || job.max_iterations > preview_limit {
+                    if pending.coarse_pass
+                        && (factor < 1.0 || job.samples > 1 || job.max_iterations > preview_limit)
+                    {
                         let mut preview = job.clone();
                         preview.width = ((job.width as f64 * factor).round() as usize).max(1);
                         preview.height = ((job.height as f64 * factor).round() as usize).max(1);
@@ -334,6 +374,7 @@ impl Studio {
             })
             .expect("could not start rendering thread");
         let mut app = Self {
+            performance: Default::default(),
             appearance,
             appearance_saved: appearance,
             appearance_retry: None,
@@ -346,14 +387,18 @@ impl Studio {
             fit_target: 10.0,
             view: View::default(),
             project_files: ProjectFiles::default(),
+            about_open: false,
             prompt: None,
             closing: false,
             formula: FormulaEditor::default(),
             gallery: Gallery::default(),
-            pan_horizontal: 0.0,
-            pan_vertical: 0.0,
+            follow_path: false,
+            linked_points: [true; 2],
+            pan_centre: None,
+            pan_drag: None,
             iterations: 600,
             quality: 1.0,
+            preview_width: None,
             backend: Backend::Cpu,
             samples: 1,
             colours: ColourSettings::default(),
@@ -377,6 +422,7 @@ impl Studio {
                 )
             },
             selected_colour_stop: 0,
+            include_move: true,
             preset_name: String::new(),
             user_presets,
             selected_preset: None,
@@ -387,11 +433,14 @@ impl Studio {
             video_follow_live: true,
             video_start: None,
             video_end: None,
+            motion: motion::Panel::default(),
             timeline: TimelineEditor::default(),
             history: editing::History::default(),
             mapping: None,
             requested_timeline_time: None,
             rendered_timeline_time: None,
+            requested_grid: None,
+            rendered_grid: None,
             displayed: None,
             png_worker: None,
             still: still::Settings::default(),
@@ -404,11 +453,16 @@ impl Studio {
             active_video: None,
             checked: None,
             inspect: output::Inspector::default(),
+            tiles: tiles::CanvasTiles::new(ctx),
+            loupe: Default::default(),
+            show_loupe: false,
+            path_overlay: Default::default(),
             status: "Preparing first view".into(),
             texture: None,
             rendered: None,
             fade: None,
             colour_worker: colour_worker::ColourWorker::new(ctx),
+            canvas_size: None,
             render_size: (0, 0),
             detail_size: (0, 0),
             preview_info: String::new(),
@@ -498,24 +552,152 @@ impl Studio {
         }
         let amount = delta_points * self.coordinate_drag_sensitivity;
         if amount != 0.0 {
-            if real {
-                self.pan_by_slider(amount, 0.0);
-            } else {
-                self.pan_by_slider(0.0, amount);
-            }
+            let step = amount * self.view.span();
+            let (re, im) = if real { (step, 0.) } else { (0., step) };
+            self.translate_live(re, im);
         }
     }
 
-    fn pan_by_slider(&mut self, horizontal: f64, vertical: f64) {
+    fn remember_pan_centre(&mut self) {
+        self.pan_centre
+            .get_or_insert_with(|| (self.view.re.clone(), self.view.im.clone()));
+    }
+
+    // Offsets are measured in canvas heights, in the current camera's axes.
+    // Subtract before conversion so deep-zoom pans survive beyond f64 precision.
+    fn pan_offsets(&self) -> [f64; 2] {
+        let Some((re, im)) = &self.pan_centre else {
+            return [0.; 2];
+        };
         let span = self.view.span();
-        self.view.translate(horizontal * span, vertical * span);
+        let offsets = self.colours.camera.lens(None).inverse(
+            self.view.re.sub(re).to_f64() / span,
+            self.view.im.sub(im).to_f64() / span,
+        );
+        // A round trip through a rotated lens can leave a few ulps on the
+        // stationary axis. A centred rail must still return to the exact origin.
+        let noise = offsets[0].abs().max(offsets[1].abs()) * 16. * f64::EPSILON;
+        offsets.map(|v| if v.abs() <= noise { 0. } else { v })
+    }
+
+    fn pan_control(&mut self, ui: &mut egui::Ui, horizontal: bool) {
+        ui.label(if horizontal {
+            "Pan left / right"
+        } else {
+            "Pan down / up"
+        });
+        let pointer = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+        let [x, y] = self.pan_offsets();
+        let (previous, other) = if horizontal { (x, y) } else { (y, x) };
+        let drag = self
+            .pan_drag
+            .as_ref()
+            .filter(|d| d.horizontal == horizontal);
+        // Leave room for another drag even after moving many screens.
+        let range = drag.map_or_else(|| (previous.abs() + 0.2).max(1.), |d| d.range);
+        let other = drag.map_or(other, |d| d.other);
+        let mut latch = drag.and_then(|d| d.latch);
+        let snap = range * (12. / ui.spacing().slider_width.max(1.) as f64).clamp(0.02, 0.10);
+        let (response, next) = navigation::rail(ui, previous, -range..=range, drag.is_some());
+        let value = if pointer
+            && (next != previous || latch.is_some())
+            && (next.abs() <= snap
+                || (drag.is_some() && previous * next < 0.)
+                || latch.is_some_and(|x| (next - x).abs() < snap))
+        {
+            if previous * next < 0. {
+                latch = Some(next);
+            }
+            0.
+        } else {
+            latch = None;
+            next
+        };
+        let response = response.on_hover_text(format!(
+            "Camera offset {value:+.3} view heights. Drag the preview or this slider to pan."
+        ));
+        let centre = response.rect.center();
+        ui.painter().vline(
+            centre.x,
+            centre.y - 9.0..=centre.y + 9.0,
+            egui::Stroke::new(1.5, self.appearance.theme.accent()),
+        );
+        if response.is_pointer_button_down_on()
+            && !navigation::cancelled(ui.ctx())
+            && (drag.is_some() || ui.input(|i| i.pointer.primary_pressed()))
+        {
+            self.pan_drag = Some(PanDrag {
+                horizontal,
+                range,
+                other,
+                latch,
+            });
+        } else if self
+            .pan_drag
+            .as_ref()
+            .is_some_and(|d| d.horizontal == horizontal)
+        {
+            self.pan_drag = None;
+        }
+        if value != previous && ui.input(|i| i.focused) {
+            let (x, y) = if horizontal {
+                (value, other)
+            } else {
+                (other, value)
+            };
+            self.set_pan_offsets(x, y);
+        }
+    }
+
+    fn set_pan_offsets(&mut self, horizontal: f64, vertical: f64) {
+        let (re, im) = self
+            .pan_centre
+            .get_or_insert_with(|| (self.view.re.clone(), self.view.im.clone()));
+        let span = self.view.span();
+        let [x, y] = self.colours.camera.lens(None).map(horizontal, vertical);
+        let next_re = re.add(&Fixed::from_f64(x * span));
+        let next_im = im.add(&Fixed::from_f64(y * span));
+        self.commit_pan(next_re, next_im);
+    }
+
+    fn commit_pan(&mut self, re: Fixed, im: Fixed) -> bool {
+        if (self.view.re == re && self.view.im == im)
+            || re.to_f64().abs() >= 1_000_000.
+            || im.to_f64().abs() >= 1_000_000.
+        {
+            return false;
+        }
+        if self.follow_path
+            && !self.shift_captures(
+                &re.sub(&self.view.re),
+                &im.sub(&self.view.im),
+                self.linked_points,
+            )
+        {
+            return false;
+        }
+        self.remember_pan_centre();
+        self.view.re = re;
+        self.view.im = im;
         self.needs_render = true;
         self.sync_coordinates_if_clean();
+        true
+    }
+
+    fn translate_live(&mut self, x: f64, y: f64) -> bool {
+        let mut next = self.view.clone();
+        next.translate(x, y) && self.commit_pan(next.re, next.im)
+    }
+
+    fn pan_by(&mut self, horizontal: f64, vertical: f64) -> bool {
+        let span = self.view.span();
+        let [x, y] = self.colours.camera.lens(None).map(horizontal, vertical);
+        self.translate_live(x * span, y * span)
     }
 
     fn reset_pan_sliders(&mut self) {
-        self.pan_horizontal = 0.0;
-        self.pan_vertical = 0.0;
+        self.pan_centre = None;
+        self.pan_drag = None;
     }
 
     fn zoom_limit(&self) -> f64 {
@@ -526,8 +708,26 @@ impl Studio {
         }
     }
 
+    fn clear_incompatible_captures(&mut self) {
+        if self
+            .video_start
+            .iter()
+            .chain(&self.video_end)
+            .any(|v| v.zoom > self.zoom_limit())
+        {
+            let limit = self.zoom_limit();
+            self.video_start = self.video_start.take().filter(|v| v.zoom <= limit);
+            self.video_end = self.video_end.take().filter(|v| v.zoom <= limit);
+            self.project_files.status =
+                "Incompatible camera captures cleared. Undo restores them.".into();
+        }
+    }
     fn formula_controls(&mut self, ui: &mut egui::Ui) {
+        let enabled = self.formula.enabled;
         let changes = self.formula.show(ui);
+        if !enabled && self.formula.enabled {
+            self.clear_incompatible_captures();
+        }
         if let Some(settings) = changes.replacement {
             self.replace_formula(settings, None);
             return;
@@ -592,6 +792,7 @@ impl Studio {
         let mut colours = self.colours.clone();
         colours.phase = (colours.phase + self.colour_motion).rem_euclid(1.0);
         Ok(GalleryScene {
+            timing: self.video_timing(),
             formula,
             view,
             colours,
@@ -606,7 +807,13 @@ impl Studio {
         self.timeline.clear_selection();
         self.formula.load(Some(choice.scene.formula));
         self.view = choice.scene.view;
-        self.colours = choice.scene.colours;
+        // A gallery can stay open across edits. A tile owns the palette,
+        // but must never roll the project's motion or effects back in time.
+        let mut colours = choice.scene.colours;
+        colours.camera = std::mem::take(&mut self.colours.camera);
+        colours.effects = std::mem::take(&mut self.colours.effects);
+        self.colours = colours;
+        self.clear_incompatible_captures();
         self.selected_colour_stop = 0;
         self.colour_motion = 0.0;
         self.timeline.pause();
@@ -640,7 +847,9 @@ impl Studio {
                     .clone()
                     .unwrap_or_else(|| "Presets could not be loaded.".into()));
             }
+            let motion = choice.scene.colours.has_motion();
             let preset = UserPreset {
+                camera_move: None,
                 name: name.clone(),
                 real: choice.scene.view.re.storage_decimal(),
                 imaginary: choice.scene.view.im.storage_decimal(),
@@ -651,7 +860,11 @@ impl Studio {
                 colours: choice.scene.colours,
                 animation_speed: self.animation_speed,
                 formula: Some(choice.scene.formula),
-                timeline: None,
+                timeline: motion.then_some(SavedTimeline {
+                    fps: choice.scene.timing.fps,
+                    seconds: choice.scene.timing.seconds,
+                    tracks: Default::default(),
+                }),
             };
             let updated = presets::change(path, presets::Change::Add(&preset))?;
             self.selected_preset = Some(updated.len() - 1);
@@ -659,7 +872,7 @@ impl Studio {
             self.preset_error = None;
             Ok(())
         })();
-        self.gallery.status = match result {
+        self.gallery.action_status = match result {
             Ok(()) => format!("Saved {name} to My saved presets."),
             Err(error) => format!("Could not save preset: {error}"),
         };
@@ -672,11 +885,13 @@ impl Studio {
         self.timeline.pause();
         self.view = match name {
             "Seahorse valley" => View {
+                lens: Default::default(),
                 re: Fixed::parse("-0.743643887037151").unwrap(),
                 im: Fixed::parse("0.131825904205330").unwrap(),
                 zoom: 3.0,
             },
             "Elephant valley" => View {
+                lens: Default::default(),
                 re: Fixed::parse("0.282").unwrap(),
                 im: Fixed::parse("0.01").unwrap(),
                 zoom: 1.2,
@@ -709,13 +924,15 @@ impl Studio {
             return;
         };
         self.render_size = (width, height);
-        self.fast_preview = self.timeline.is_moving() || self.navigation.moving();
+        self.fast_preview = self.preview_moving();
+        let reduced = self.fast_preview && self.appearance.fast_motion;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let mut fade = None;
         let (view, formula, max_iterations, samples) = if self.timeline.preview {
             let video = self.video_request(formula);
             let position = self.timeline.preview_position(video.timing());
             self.requested_timeline_time = Some(video.timing().seconds_at(position));
+            self.requested_grid = Some(video.timing());
             if !video.camera_within_formula_limit() {
                 self.timeline.pause();
                 self.status =
@@ -725,14 +942,16 @@ impl Studio {
                 self.needs_render = false;
                 return;
             }
-            let weight = video.options.blend_weight(video.timing().frame(position));
-            if weight > 0. {
+            let sample = video.options.sample(video.timing().frame(position));
+            let weight = sample.blend;
+            let position = sample.position;
+            if sample.transition() {
                 let (view, formula) = video.geometry_at(crate::timeline::Position::START);
                 fade = Some((view, formula, weight));
             }
             let (view, formula) = video.geometry_at(position);
             let iterations = video.options.iterations;
-            let detail = if !self.fast_preview {
+            let detail = if !reduced {
                 (iterations, video.options.samples)
             } else if formula.is_none() && view.zoom >= 9.0 {
                 (iterations.min(150_000), 1)
@@ -742,7 +961,8 @@ impl Studio {
             (view, formula, detail.0, detail.1)
         } else {
             self.requested_timeline_time = None;
-            let (iterations, samples) = if self.fast_preview {
+            self.requested_grid = None;
+            let (iterations, samples) = if reduced {
                 let limit = if formula.is_some() {
                     128
                 } else if self.view.zoom >= 9.0 {
@@ -754,13 +974,25 @@ impl Studio {
             } else {
                 (self.iterations, self.samples)
             };
-            (self.view.clone(), formula, iterations, samples)
+            (
+                self.view.clone().with_camera(&self.colours.camera),
+                formula,
+                iterations,
+                samples,
+            )
+        };
+        let full_samples = samples;
+        let samples = if self.preview_width.is_some() {
+            still::fitting_samples(width, height, samples, fade.is_some())
+        } else {
+            samples
         };
         let job = RenderRequest {
-            camera_aspect: self
-                .timeline
-                .preview
-                .then(|| self.video_options.width as f64 / self.video_options.height as f64),
+            camera_aspect: if self.timeline.preview {
+                Some(self.video_options.width as f64 / self.video_options.height as f64)
+            } else {
+                self.canvas_size.map(|[w, h]| w as f64 / h as f64)
+            },
             generation,
             view,
             formula,
@@ -787,13 +1019,35 @@ impl Studio {
             self.needs_render = false;
             return;
         }
-        self.navigation.requested = (!self.timeline.preview).then(|| job.view.clone());
+        self.navigation.requested = Some(job.view.clone());
+        let tiles = if !self.appearance.fast_motion
+            && !self.timeline.preview
+            && job.width * job.height >= 1_000_000
+            && !self.animate
+        {
+            let mut colours = self.colours.clone();
+            colours.phase = (colours.phase + self.colour_motion).rem_euclid(1.);
+            Some(self.tiles.plan(
+                &job,
+                self.displayed.as_deref(),
+                colours,
+                self.library.vision,
+            ))
+        } else {
+            None
+        };
         let job = RenderJob {
+            tiles,
+            coarse_pass: self.appearance.fast_motion && !(self.appearance.adaptive && reduced),
             backend: self.backend,
             request: job,
             fade,
         };
-        self.still.source = Some(job.clone());
+        let mut still = job.clone();
+        still.tiles = None;
+        still.request.samples = full_samples;
+        self.still.source = Some(still);
+        self.performance.start_frame(generation, reduced);
         if self.sender.send(job).is_ok() {
             self.rendering = true;
             self.status = "Rendering preview…".into();
@@ -827,6 +1081,7 @@ impl Studio {
                 .rendered
                 .clone_from(&self.navigation.requested);
             self.rendered_timeline_time = self.requested_timeline_time;
+            self.rendered_grid = self.requested_grid;
             self.needs_colour = true;
         }
     }
@@ -838,18 +1093,43 @@ impl Studio {
                 colours.phase = (colours.phase + self.colour_motion).rem_euclid(1.0);
                 colours
             },
-            |seconds| video::colour_at(&self.colours, self.video_options.colour_speed, seconds),
+            |seconds| {
+                let timing = self.rendered_grid.unwrap_or_else(|| self.video_timing());
+                let frame = (seconds * timing.fps as f64).round() as u32;
+                let (frame, seconds) = if self.video_options.blend_weight(frame) == 1. {
+                    (0, 0.)
+                } else {
+                    (frame, seconds)
+                };
+                let mut c =
+                    video::colour_at(&self.colours, self.video_options.colour_speed, seconds);
+                c.effects.at(timing.position(frame), frame);
+                c
+            },
         )
     }
 
     fn update_texture(&mut self, context: &egui::Context) {
-        if let Some((frame, colour_image)) = self.colour_worker.poll()
+        if let Some((frame, colour_image, compute, vision)) = self.colour_worker.poll()
+            && vision == self.library.vision
+            && (self.timeline.is_moving() || self.animate || frame.colours == self.image_colours())
             && self.rendered.as_ref().is_some_and(|latest| {
-                (latest.generation == frame.generation && latest.preview == frame.preview)
-                    || self.timeline.is_moving()
-                    || (self.navigation.moving() && frame.time.is_none())
+                let current =
+                    latest.generation == frame.generation && latest.preview == frame.preview;
+                let same_mode = frame.time.is_some() == self.timeline.preview;
+                let latest_request = frame.generation == self.generation.load(Ordering::Relaxed);
+                same_mode
+                    && ((self.appearance.fast_motion && self.preview_moving())
+                        || (current
+                            && (!self.needs_render || self.preview_moving())
+                            && latest_request
+                            && (self.appearance.fast_motion || !frame.preview)))
             })
         {
+            self.loupe = Default::default();
+            self.performance
+                .finish_frame(&frame, &self.appearance, compute);
+            self.performance.shown_grid = self.rendered_grid;
             self.displayed = Some(Arc::new(frame));
             self.navigation
                 .displayed
@@ -872,14 +1152,23 @@ impl Studio {
             self.navigation
                 .colouring
                 .clone_from(&self.navigation.rendered);
+            let colours = self.image_colours();
+            let cached = self
+                .tiles
+                .take_rgba(image.generation, &colours, self.library.vision);
             self.colour_worker.submit(
                 Arc::clone(image),
-                self.image_colours(),
+                colours,
                 self.library.vision,
                 self.rendered_timeline_time,
-                self.fade
-                    .clone()
-                    .map(|(image, weight)| (image, weight, self.colours.clone())),
+                self.fade.clone().map(|(image, weight)| {
+                    (image, weight, {
+                        let mut c = self.colours.clone();
+                        c.effects.at(crate::timeline::Position::START, 0);
+                        c
+                    })
+                }),
+                cached,
             );
             self.needs_colour = false;
         }
@@ -913,15 +1202,20 @@ impl Studio {
         let worker = std::thread::Builder::new()
             .name("save-png".into())
             .spawn(move || {
+                if crate::project::is_checkpoint(&path) {
+                    return Err("Choose a PNG path outside the protected video checkpoints.".into());
+                }
                 let folder = path.parent().ok_or("Invalid PNG destination")?;
                 std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+                let dest = video::publication_path(&path)?;
+                let folder = dest.parent().ok_or("Missing PNG folder")?;
                 let file = tempfile::Builder::new()
                     .suffix(".png")
                     .tempfile_in(folder)
                     .map_err(|e| e.to_string())?;
                 save(file.path())?;
                 file.as_file().sync_all().map_err(|e| e.to_string())?;
-                file.persist(&path).map_err(|e| e.to_string())?;
+                file.persist(&dest).map_err(|e| e.to_string())?;
                 Ok(path)
             });
         match worker {
@@ -954,14 +1248,28 @@ impl Studio {
     }
 
     fn save_user_preset(&mut self) {
-        if self.coordinate_dirty && !self.apply_coordinate_inputs() {
-            return;
-        }
+        let (real, imaginary) = if self.coordinate_dirty {
+            if !self.coordinates_resolved() {
+                return;
+            }
+            match self.parse_coordinate_inputs() {
+                Ok((re, im)) => (re.storage_decimal(), im.storage_decimal()),
+                Err(e) => {
+                    self.coordinate_error = Some(e.into());
+                    return;
+                }
+            }
+        } else {
+            (
+                self.view.re.storage_decimal(),
+                self.view.im.storage_decimal(),
+            )
+        };
         if self.preset_load_failed || !self.formula.can_render() {
             return;
         }
         let name = self.preset_name.trim();
-        if name.is_empty() || name.len() > 80 {
+        if name.is_empty() || name.chars().count() > 80 {
             self.preset_error = Some("Choose a name of 1–80 characters.".into());
             return;
         }
@@ -975,15 +1283,29 @@ impl Studio {
             return;
         }
         let tracks = self.timeline.tracks.active(self.formula.parameters());
-        let timeline = (!tracks.is_empty()).then_some(SavedTimeline {
-            fps: self.video_options.fps,
-            seconds: self.video_options.seconds,
-            tracks,
+        let v = &self.video_options;
+        let camera_move = self.include_move.then(|| presets::CameraMove {
+            colour_speed: Some(v.colour_speed),
+            start: self.video_start.as_ref().map(SavedView::from),
+            end: self.video_end.as_ref().map(SavedView::from),
+            zoom_change: v.zoom_change,
+            smooth: v.smooth_camera,
+            focal: v.focal_path,
+            ping_pong: v.ping_pong,
+            repeats: v.repeat_count,
+            blend: v.blend_frames,
         });
+        let timeline = (camera_move.is_some() || !tracks.is_empty() || self.colours.has_motion())
+            .then_some(SavedTimeline {
+                fps: self.video_options.fps,
+                seconds: self.video_options.seconds,
+                tracks,
+            });
         let preset = UserPreset {
+            camera_move,
             name: name.to_owned(),
-            real: self.view.re.storage_decimal(),
-            imaginary: self.view.im.storage_decimal(),
+            real,
+            imaginary,
             zoom: self.view.zoom,
             iterations: self.iterations,
             samples: self.samples,
@@ -998,6 +1320,9 @@ impl Studio {
         };
         match presets::change(path, presets::Change::Add(&preset)) {
             Ok(updated) => {
+                if self.coordinate_dirty {
+                    self.apply_coordinate_inputs();
+                }
                 self.user_presets = updated;
                 self.selected_preset = Some(self.user_presets.len() - 1);
                 self.preset_error = None;
@@ -1019,12 +1344,32 @@ impl Studio {
                 Ok(view) => {
                     self.timeline.pause();
                     self.view = view;
+                    self.follow_path = false;
+                    self.video_start = None;
+                    self.video_end = None;
+                    self.video_options.zoom_change = 0.;
+                    if let Some(m) = preset.camera_move {
+                        self.video_start = m.start.and_then(|v| v.view().ok());
+                        self.video_end = m.end.and_then(|v| v.view().ok());
+                        let v = &mut self.video_options;
+                        if let Some(speed) = m.colour_speed {
+                            v.colour_speed = speed;
+                        }
+                        v.zoom_change = m.zoom_change;
+                        v.smooth_camera = m.smooth;
+                        v.focal_path = m.focal;
+                        v.ping_pong = m.ping_pong;
+                        v.repeat_count = m.repeats;
+                        self.video_options.blend_frames = m.blend;
+                    } else {
+                        self.video_options.blend_frames = 0;
+                    }
                     self.formula.load(preset.formula);
                     self.timeline = TimelineEditor::default();
                     if let Some(timeline) = preset.timeline {
                         self.video_options.fps = timeline.fps;
                         self.video_options.seconds = timeline.seconds;
-                        self.video_options.blend_frames = 0;
+                        self.timeline.set_repeats(&self.video_options);
                         self.timeline.tracks = timeline.tracks;
                         self.timeline.open = true;
                     }
@@ -1071,8 +1416,16 @@ impl Studio {
         }
     }
 
+    // The pan reference belongs to the edit session, never a saved file.
+    fn history_snapshot(&self) -> Project {
+        let mut p = self.project_snapshot();
+        p.pan_centre = self.pan_centre.clone();
+        p.pan_links = self.follow_path.then_some(self.linked_points);
+        p
+    }
     fn project_snapshot(&self) -> Project {
         let view = UserPreset {
+            camera_move: None,
             name: "Project view".into(),
             real: self.view.re.storage_decimal(),
             imaginary: self.view.im.storage_decimal(),
@@ -1152,6 +1505,9 @@ impl Studio {
         self.needs_render = true;
         self.needs_colour = true;
         self.reset_pan_sliders();
+        self.pan_centre = project.pan_centre;
+        self.follow_path = project.pan_links.is_some();
+        self.linked_points = project.pan_links.unwrap_or([true; 2]);
         self.sync_coordinates();
         if let Some([real, imaginary]) = project.coordinate_draft {
             self.coordinate_re = real;
@@ -1283,6 +1639,26 @@ impl Studio {
             self.open_project(path, true);
         }
         egui::CollapsingHeader::new("My saved presets").show(ui, |ui| self.preset_controls(ui));
+        ui.separator();
+        if ui.button("About GenBrot…").clicked() {
+            self.about_open = true;
+            ui.close();
+        }
+        ui.weak(concat!("GenBrot v", env!("CARGO_PKG_VERSION")));
+        ui.small(format!(
+            "Project format {} · reads formats 1 and 2",
+            crate::project::VERSION
+        ));
+        if ui
+            .button("View updates on GitHub…")
+            .on_hover_text("Open the latest release and downloads in your browser.")
+            .clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                "https://github.com/cantwalkwontrun/GenBrot/releases/latest",
+            ));
+            ui.close();
+        }
     }
 
     fn video_request(&self, formula: Option<Formula>) -> VideoRequest {
@@ -1400,6 +1776,17 @@ impl Studio {
         snapshot: Option<Project>,
         checking: bool,
     ) {
+        self.spawn_video(context, job, request, snapshot, checking, false);
+    }
+    fn spawn_video(
+        &mut self,
+        context: &egui::Context,
+        job: VideoJob,
+        request: VideoRequest,
+        snapshot: Option<Project>,
+        checking: bool,
+        repair: bool,
+    ) {
         if job != VideoJob::Estimate
             && let Err(error) = self.queue.handoff(&request, &snapshot)
         {
@@ -1417,7 +1804,28 @@ impl Studio {
             .name("mandelbrot-video".into())
             .spawn(move || {
                 if checking {
-                    let report = video::Preflight::check(&request, &worker_control);
+                    let report = (|| {
+                        let backup = if repair {
+                            Some(video::repair_with_progress(
+                                &request,
+                                snapshot.as_ref().ok_or("Missing project")?,
+                                &worker_control,
+                                |done, total| {
+                                    let _ = sender.send(VideoEvent::Repair(done, total));
+                                    context.request_repaint();
+                                },
+                            )?)
+                        } else {
+                            None
+                        };
+                        let mut report = video::Preflight::check(&request, &worker_control)?;
+                        if let Some(saved) = backup {
+                            report
+                                .cache
+                                .push_str(&format!(" · Backup saved to {}", saved.display()));
+                        }
+                        Ok::<_, String>(report)
+                    })();
                     let result = report.map(|report| {
                         Box::new(output::CheckedJob {
                             job,
@@ -1483,6 +1891,18 @@ impl Studio {
                     }
                 };
                 match event {
+                    VideoEvent::Repair(done, total) => {
+                        self.video_progress = done as f32 / total.max(1) as f32;
+                        self.video_status = if done == total {
+                            "Rebuilding and checking resume project…".into()
+                        } else {
+                            format!(
+                                "Backing up resume file · {:.1}% of {:.1} MiB",
+                                self.video_progress * 100.,
+                                total as f64 / 1048576.
+                            )
+                        };
+                    }
                     VideoEvent::Progress(progress) => {
                         let done = progress.completed;
                         let total = progress.total;
@@ -1555,7 +1975,7 @@ impl Studio {
         }
     }
 
-    fn preview_video_settings(&self) -> (Timing, [u32; 2], f64, bool, u32, usize) {
+    fn preview_video_settings(&self) -> (Timing, [u32; 2], f64, bool, u32, usize, bool) {
         let options = &self.video_options;
         let detail = if self.video_follow_live {
             (self.iterations, self.samples)
@@ -1569,6 +1989,7 @@ impl Studio {
             options.smooth_camera,
             detail.0,
             detail.1,
+            options.ping_pong,
         )
     }
 
@@ -1623,6 +2044,8 @@ impl Studio {
                 camera_changed |= self.video_end.take().is_some();
             }
         });
+        self.reconcile_links();
+        self.path_controls(ui);
         ui.label("Zoom change (log10)");
         ui.add_enabled(
             self.video_end.is_none(),
@@ -1635,6 +2058,8 @@ impl Studio {
             &mut self.video_options.smooth_camera,
             "Ease camera movement",
         );
+        camera_changed |= ui.checkbox(&mut self.video_options.focal_path,"Follow zoom towards target")
+            .on_hover_text("Pan more while the frame is wide. This avoids a sudden jump near a deep target. Turn off for the original straight interpolation.").changed();
         ui.label("Colour speed (cycles / second)");
         ui.add(
             egui::Slider::new(&mut self.video_options.colour_speed, -1.0..=1.0)
@@ -1662,10 +2087,21 @@ impl Studio {
             .add(egui::Slider::new(&mut options.fps, 1..=MAX_FPS))
             .changed();
         if duration_changed || fps_changed {
-            options.set_forward_frames(options.timing().frames());
+            let frames = options.timing().frames();
+            self.video_options
+                .set_forward_frames(frames.max(self.active_minimum()));
         }
         self.repeat_controls(ui);
+        if duration_changed
+            || fps_changed
+            || camera_changed
+            || previous_settings != self.preview_video_settings()
+            || previous_blend != self.video_options.active_blend()
+        {
+            self.fit_automation();
+        }
         self.timeline.set_repeats(&self.video_options);
+        self.camera_summary(ui);
         ui.label("Resolution");
         ui.horizontal_wrapped(|ui| {
             for (name, width, height) in [
@@ -1731,7 +2167,16 @@ impl Studio {
                     Encoder::Nvidia,
                     Encoder::Nvidia.name(),
                 );
+                ui.selectable_value(
+                    &mut self.video_options.encoder,
+                    Encoder::Hevc,
+                    Encoder::Hevc.name(),
+                );
             });
+        if self.video_options.encoder != Encoder::Software {
+            ui.small("Preflight checks this resolution. Software H.264 requires your approval if hardware fails.");
+        }
+        ui.small(video::memory_estimate(&self.video_options));
         ui.label("Quality: lower is better (NVIDIA 0 = auto)");
         ui.add(egui::Slider::new(&mut self.video_options.quality, 0..=51));
         ui.label("Encoder detail");
@@ -1782,6 +2227,7 @@ impl Studio {
             if ui.button("Resume original export…").on_hover_text("Choose resume.mandelbrot in the saved .mp4.frames folder. The current edit stays open.").clicked(){
                 self.resume_original(ui.ctx());
             }
+            self.export_summary(ui, false);
             if ui
                 .add_enabled(
                     self.formula.can_render(),
@@ -1800,6 +2246,7 @@ impl Studio {
                 ui.checkbox(&mut self.pad_drafts,"Fit draft with black bars")
                     .on_hover_text("Keeps the full view within 854 × 480. Turn off for a larger draft without bars.");
             }
+            self.export_summary(ui, true);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(self.formula.can_render(), egui::Button::new("Draft MP4"))
@@ -1850,28 +2297,49 @@ impl Studio {
     }
 
     fn precision_hint(&self, ui: &mut egui::Ui, export: bool) {
-        if self.backend != Backend::Gpu {
-            return;
-        }
         let Ok(formula) = self.formula.active() else {
             return;
         };
         let mut rows = Vec::new();
         let mut line =
             |label: &str, view: &View, w, h, samples, iterations, formula: Option<&Formula>| {
+                let mag = view.zoom - view.lens.0[0].hypot(view.lens.0[2]).log10();
                 let limit = crate::gpu::zoom_limit(view, w, h, samples);
                 let reason = if view.zoom > limit {
                     Some("precision")
                 } else if iterations > crate::gpu::MAX_ITERATIONS {
                     Some("over 8,192 iterations")
                 } else {
-                    formula.and_then(|f| f.gpu_program().err())
+                    formula.and_then(|f| {
+                        let spacing =
+                            view.span() * view.lens.spacing() / (h.max(1) * samples.max(1)) as f64;
+                        if f.loses_offset_at(view, spacing, f64::from(f32::EPSILON), iterations) {
+                            Some("intermediate offset")
+                        } else {
+                            f.gpu_program().err()
+                        }
+                    })
                 };
                 let status = reason.map_or_else(
                     || format!("GPU to 10^{limit:.2}"),
                     |msg| format!("CPU · {msg} (limit 10^{limit:.2})"),
                 );
-                rows.push(format!("{label} · {status}"));
+                let estimate = if let Some(f) = formula
+                    && f.loses_offset_at(
+                        view,
+                        view.span() * view.lens.spacing() / (h.max(1) * samples.max(1)) as f64,
+                        f64::EPSILON,
+                        iterations,
+                    ) {
+                    "Check precision · large intermediate offset".to_owned()
+                } else if formula.is_some_and(Formula::spatially_constant) {
+                    "CPU · uniform formula · double precision".into()
+                } else if self.backend == Backend::Gpu {
+                    status
+                } else {
+                    "CPU".into()
+                };
+                rows.push(format!("{label} · effective 10^{mag:.3}× · {estimate}"));
             };
         if export {
             let request = self.video_request(formula);
@@ -1890,10 +2358,26 @@ impl Studio {
                     frame.formula.as_ref(),
                 );
             }
-        } else if self.detail_size.1 > 0 && !self.timeline.preview {
+        } else if self.timeline.preview {
+            let req = self.video_request(formula);
+            let frame = req.frame_request(
+                req.options
+                    .sample(self.timeline.output_frame(req.timing()))
+                    .position,
+            );
+            line(
+                "Playhead",
+                &frame.view,
+                frame.width,
+                frame.height,
+                frame.samples,
+                frame.max_iterations,
+                frame.formula.as_ref(),
+            );
+        } else if self.detail_size.1 > 0 {
             line(
                 "Canvas",
-                &self.view,
+                &self.view.clone().with_camera(&self.colours.camera),
                 self.detail_size.0,
                 self.detail_size.1,
                 self.samples,
@@ -1902,7 +2386,16 @@ impl Studio {
             );
         }
         for row in rows {
-            ui.small(row).on_hover_text("Estimated single-precision limit at this centre, resolution and sample count. Beyond it GenBrot uses the CPU. Device availability and animated formula values can change the actual processor.");
+            let warn = row.contains("Check precision")
+                || row.contains("intermediate offset")
+                || row.contains("needs stable")
+                || row.contains("uniform formula");
+            let response = if warn {
+                ui.colored_label(ui.visuals().warn_fg_color, egui::RichText::new(row).small())
+            } else {
+                ui.small(row)
+            };
+            response.on_hover_text("Effective magnification combines the main zoom, lens and push. Estimated single-precision limit at this centre, resolution and sample count. Beyond it GenBrot uses the CPU. Device availability and animated formula values can change the actual processor.");
         }
     }
 
@@ -1917,6 +2410,7 @@ impl Studio {
                 }
             }
         });
+        self.benchmark_controls(ui);
     }
 
     fn preset_controls(&mut self, ui: &mut egui::Ui) {
@@ -1925,6 +2419,16 @@ impl Studio {
                 .size(11.0)
                 .color(TEXT_DIM),
         );
+        ui.checkbox(&mut self.include_move,"Include camera move").on_hover_text("Store captures, zoom path, repeats and loop settings. Camera effects and keys are always saved. Save project for full export settings.");
+        if self.include_move {
+            let v = &self.video_options;
+            ui.small(format!(
+                "{} plays · {} frames · {:.3} s total",
+                v.repeat_count,
+                v.output_frames(),
+                v.output_seconds()
+            ));
+        }
         ui.add(
             egui::TextEdit::singleline(&mut self.preset_name)
                 .hint_text("Name your preset")
@@ -2112,9 +2616,11 @@ impl Studio {
                         .line_segment([tip, tip + egui::vec2(-4. * direction, dy)], stroke);
                 }
             }
-            if handle.dragged() {
-                let delta = ui.ctx().input(|input| input.pointer.delta().x) as f64;
-                self.drag_coordinate(real, delta);
+            if let Some(delta) =
+                navigation::drag_step(&handle, &mut self.navigation.coordinates[usize::from(real)])
+                && delta.x != 0.
+            {
+                self.drag_coordinate(real, f64::from(delta.x));
             }
             let text = if real {
                 &mut self.coordinate_re
@@ -2191,6 +2697,8 @@ impl Studio {
                     self.processor_controls(ui);
                 }
             }
+            self.motion_controls(ui);
+            self.camera_controls(ui);
             section(ui, "Explore");
             self.explore(ui);
         }
@@ -2240,16 +2748,25 @@ impl Studio {
             .mul_add(10.0, 0.0)
             .min(zoom_limit);
         let limit = self.zoom_drag_range.unwrap_or(range).min(zoom_limit);
-        let response =
-            ui.add(egui::Slider::new(&mut self.view.zoom, 0.0..=limit).show_value(false));
-        self.zoom_drag_range = response.is_pointer_button_down_on().then_some(limit);
-        if response.changed() {
+        let (response, zoom) = navigation::rail(
+            ui,
+            self.view.zoom,
+            0.0..=limit,
+            self.zoom_drag_range.is_some(),
+        );
+        self.zoom_drag_range = (response.is_pointer_button_down_on()
+            && !navigation::cancelled(ui.ctx())
+            && (self.zoom_drag_range.is_some() || ui.input(|i| i.pointer.primary_pressed())))
+        .then_some(limit);
+        if zoom != self.view.zoom {
+            self.view.zoom = zoom;
             self.reset_pan_sliders();
             self.needs_render = true;
         }
         ui.add_space(8.0);
         self.precision_hint(ui, false);
         ui.collapsing("Zoom settings", |ui| {
+            self.motion_quality(ui);
             ui.label("Wheel and pinch sensitivity");
             ui.add(egui::Slider::new(&mut self.appearance.wheel_percent, 25..=300).suffix("%"));
             ui.label("Zoom smoothing");
@@ -2259,33 +2776,37 @@ impl Studio {
                 let defaults = Appearance::default();
                 self.appearance.wheel_percent = defaults.wheel_percent;
                 self.appearance.smoothing_ms = defaults.smoothing_ms;
+                if self.appearance.fast_motion { self.appearance.fast_motion = false; self.needs_render = true; self.rendering = false; }
             }
         });
-        ui.label("Pan left / right");
-        let previous_horizontal = self.pan_horizontal;
-        let horizontal =
-            ui.add(egui::Slider::new(&mut self.pan_horizontal, -1.0..=1.0).show_value(false));
-        if horizontal.changed() {
-            self.pan_by_slider(self.pan_horizontal - previous_horizontal, 0.0);
+        self.path_link_controls(ui);
+        ui.add_enabled_ui(!self.timeline.preview,|ui|{
+        self.pan_control(ui, true);
+        self.pan_control(ui, false);
+        ui.horizontal_wrapped(|ui| {
+            let moved=self.pan_offsets()!=[0.,0.];
+            if ui.add_enabled(moved,egui::Button::new("Centre pan")).on_hover_text("Return both axes to the exact pan centre.").clicked(){
+                self.set_pan_offsets(0.,0.);
+            }
+            if ui.add_enabled(moved,egui::Button::new("Set centre here")).on_hover_text("Make the current position the midpoint of both sliders without moving the view.").clicked(){
+                self.reset_pan_sliders();
+            }
+        });
+        });
+        if self.timeline.preview {
+            if ui.button("Return to live to pan").clicked() {
+                self.timeline.pause();
+                self.timeline.preview = false;
+                self.needs_render = true;
+            }
+        } else {
+            ui.small(match (self.follow_path, self.linked_points) {
+                (true, [true, true]) => "Pan · Live + A and B",
+                (true, [true, false]) => "Pan · Live + A",
+                (true, [false, true]) => "Pan · Live + B",
+                _ => "Pan · Live centre",
+            });
         }
-        if horizontal.drag_stopped() || horizontal.lost_focus() {
-            self.pan_horizontal = 0.0;
-        }
-        ui.label("Pan down / up");
-        let previous_vertical = self.pan_vertical;
-        let vertical =
-            ui.add(egui::Slider::new(&mut self.pan_vertical, -1.0..=1.0).show_value(false));
-        if vertical.changed() {
-            self.pan_by_slider(0.0, self.pan_vertical - previous_vertical);
-        }
-        if vertical.drag_stopped() || vertical.lost_focus() {
-            self.pan_vertical = 0.0;
-        }
-        ui.label(
-            RichText::new("Pan sliders reset when released · scroll to zoom at the pointer")
-                .size(11.0)
-                .color(TEXT_DIM),
-        );
         ui.add_space(12.0);
         egui::ComboBox::from_id_salt("locations")
             .selected_text("Jump to a location…")
@@ -2312,6 +2833,7 @@ impl Studio {
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
+        self.effects_controls(ui);
         self.colour_controls(ui);
         ui.separator();
         section(ui, "Detail");
@@ -2333,23 +2855,43 @@ impl Studio {
         {
             self.needs_render = true;
         }
-        ui.horizontal(|ui| {
-            ui.label("Preview resolution");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0}%", self.quality * 100.0)).color(TEXT_DIM));
-            });
+        ui.label("Preview resolution");
+        let before = self.preview_width;
+        ui.horizontal_wrapped(|ui| {
+            for (label, width) in [("Canvas",None),("1080p",Some(1920)),("4K",Some(3840)),("8K",Some(7680))] {
+                ui.selectable_value(&mut self.preview_width,width,label)
+                .on_hover_text("Fixed previews use 16∶9 in Explore and keep the video aspect during playback. This setting lasts until you close GenBrot.");
+            }
         });
-        if ui
-            .add(
-                egui::Slider::new(&mut self.quality, 0.25..=2.0)
-                    .step_by(0.05)
-                    .show_value(false),
-            )
-            .on_hover_text("100% uses the canvas pixel size. Higher settings render extra detail. Texture and sample limits can reduce the actual size shown below the image.")
-            .changed()
-        {
+        if before != self.preview_width {
             self.needs_render = true;
+            self.stop_navigation();
         }
+        if let Some(w) = self.preview_width {
+            ui.small(format!("Up to {w} × {} · preview only", w * 9 / 16));
+            if let Some(job) = &self.still.source
+                && let Some(image) = &self.rendered
+                && image.generation == job.request.generation
+                && image.samples < job.request.samples
+            {
+                ui.small(format!(
+                    "Preview uses {0}×{0} samples to fit memory. Export keeps your settings.",
+                    image.samples
+                ));
+            }
+        } else {
+            ui.label(format!("Canvas scale · {:.0}%", self.quality * 100.));
+            if ui.add(egui::Slider::new(&mut self.quality, 0.25..=2.0).step_by(0.05).show_value(false))
+                .on_hover_text("100% uses the canvas pixel size. Higher settings render extra detail. Texture and sample limits can reduce the actual size shown below the image.")
+                .changed() {
+                self.needs_render = true;
+            }
+        }
+        self.motion_quality(ui);
+        ui.checkbox(&mut self.show_loupe, "1:1 canvas loupe")
+            .on_hover_text(
+                "Hover over the finished image to see original render pixels at display density.",
+            );
         if !self.preview_info.is_empty() {
             ui.collapsing("Preview diagnostics", |ui| {
                 ui.small(&self.preview_info);
@@ -2389,28 +2931,104 @@ impl Studio {
         }
     }
 
+    fn preview_moving(&self) -> bool {
+        self.timeline.is_moving()
+            || self.navigation.moving()
+            || self.zoom_drag_range.is_some()
+            || self.pan_drag.is_some()
+    }
+    fn motion_quality(&mut self, ui: &mut egui::Ui) {
+        let previous = (self.appearance.fast_motion, self.appearance.adaptive);
+        ui.horizontal(|ui|{
+            ui.label("Motion");
+            ui.selectable_value(&mut self.appearance.fast_motion,false,"Sharp").on_hover_text("Render zoom and playback at the selected preview resolution and detail. Demanding views can update more slowly.");
+            ui.selectable_value(&mut self.appearance.fast_motion,true,"Fast").on_hover_text("Temporarily reduce resolution while navigating and playing.");
+        });
+        if self.appearance.fast_motion {
+            ui.checkbox(&mut self.appearance.adaptive, "Adaptive playback");
+            if self.appearance.adaptive {
+                ui.label("Target frames per second");
+                ui.add(egui::Slider::new(&mut self.appearance.target_fps, 5..=60));
+                ui.label("Minimum moving edge");
+                ui.add(
+                    egui::Slider::new(&mut self.appearance.floor, 128..=3840)
+                        .step_by(32.)
+                        .suffix(" px"),
+                );
+                ui.small("Up to 4K in motion, limited by the preview size. Full detail returns on pause.");
+            }
+        }
+        if (self.appearance.fast_motion, self.appearance.adaptive) != previous {
+            self.needs_render = true;
+            self.rendering = false;
+        }
+    }
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size();
-        let sense = if self.timeline.preview {
+        let sense = if self.timeline.preview || self.path_overlay.open {
             Sense::hover()
         } else {
             Sense::click_and_drag()
         };
-        let (canvas, response) = ui.allocate_exact_size(available, sense);
+        let (id, canvas) = ui.allocate_space(available);
         ui.painter()
             .rect_filled(canvas, 0.0, Color32::from_rgb(8, 9, 18));
-        let rect = if self.timeline.preview {
-            let target = egui::vec2(
+        let target = if self.timeline.preview {
+            egui::vec2(
                 self.video_options.width as f32,
                 self.video_options.height as f32,
-            );
-            let scale = (canvas.width() / target.x).min(canvas.height() / target.y);
-            egui::Rect::from_center_size(canvas.center(), target * scale)
+            )
+        } else if self.preview_width.is_some() {
+            egui::vec2(16., 9.)
         } else {
-            canvas
+            canvas.size()
         };
-        self.navigate_canvas(&response, rect);
+        if target.x <= 0. || target.y <= 0. || !canvas.is_positive() {
+            return;
+        }
+        let scale = (canvas.width() / target.x).min(canvas.height() / target.y);
+        let rect = egui::Rect::from_center_size(canvas.center(), target * scale);
+        let response = ui.interact(rect, id, sense);
+        let editing_path = self.path_overlay.open && !self.timeline.preview;
+        if editing_path {
+            self.stop_navigation();
+        } else {
+            self.navigate_canvas(&response, rect);
+        }
         self.paint_canvas(ui, rect);
+        let generation = self.generation.load(Ordering::Relaxed);
+        let complete = self
+            .displayed
+            .as_ref()
+            .is_some_and(|f| f.generation == generation && !f.preview);
+        let mut tile_colours = self.colours.clone();
+        tile_colours.phase = (tile_colours.phase + self.colour_motion).rem_euclid(1.);
+        self.tiles.paint(
+            ui,
+            rect,
+            generation,
+            complete || !self.tiles_match_view(),
+            &tile_colours,
+            self.library.vision,
+        );
+        if editing_path {
+            self.paint_path(ui, rect);
+        }
+        if !editing_path
+            && self.show_loupe
+            && complete
+            && let Some(frame) = &self.displayed
+            && let Some(p) = response.hover_pos()
+        {
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+            self.loupe.show(
+                ui,
+                frame,
+                egui::emath::RectTransform::from_to(rect, uv) * p,
+                rect,
+                uv,
+            );
+        }
         if self.library.vision != library::Vision::Normal {
             let tag = egui::Rect::from_min_size(
                 rect.left_top() + egui::vec2(6., 6.),
@@ -2427,10 +3045,20 @@ impl Studio {
             );
         }
         let pixels_per_point = ui.ctx().pixels_per_point();
-        let width = (rect.width() * pixels_per_point * self.quality).max(1.0);
-        let height = (rect.height() * pixels_per_point * self.quality).max(1.0);
-        let moving = self.timeline.is_moving() || self.navigation.moving();
-        let edge = if self.navigation.moving() {
+        let requested = if let Some(w) = self.preview_width {
+            let size = egui::vec2(w as f32, (w * 9 / 16) as f32);
+            target * (size.x / target.x).min(size.y / target.y)
+        } else {
+            rect.size() * pixels_per_point * self.quality
+        };
+        let (width, height) = (requested.x.max(1.), requested.y.max(1.));
+        let moving = self.preview_moving();
+        let reduced = moving && self.appearance.fast_motion;
+        let edge = if !reduced {
+            7680
+        } else if self.appearance.adaptive {
+            self.performance.adaptive_edge.max(self.appearance.floor)
+        } else if self.navigation.moving() {
             if self.formula.enabled {
                 384
             } else if self.view.zoom >= 9. {
@@ -2438,12 +3066,10 @@ impl Studio {
             } else {
                 960
             }
-        } else if moving {
-            640
         } else {
-            7680
+            640
         };
-        let samples = if moving {
+        let samples = if reduced {
             1
         } else if self.timeline.preview && !self.video_follow_live {
             self.video_options.samples
@@ -2456,14 +3082,22 @@ impl Studio {
                 .video_options
                 .blend_weight(self.video_timing().frame(self.timeline.position))
                 > 0.;
-        let size = still::preview_size(width, height, side, samples, blend);
+        let (size, samples) = if self.preview_width.is_some() {
+            let size = still::preview_size(width, height, side, 1, blend);
+            (size, still::fitting_samples(size.0, size.1, samples, blend))
+        } else {
+            (
+                still::preview_size(width, height, side, samples, blend),
+                samples,
+            )
+        };
         self.preview_info = still::diagnostics(
             [width, height],
             size,
             side,
             samples,
             blend,
-            moving,
+            reduced,
             if self.timeline.preview {
                 self.video_options.width as f32 / self.video_options.height as f32
             } else {
@@ -2473,27 +3107,55 @@ impl Studio {
         if !moving {
             self.detail_size = size;
         }
+        let canvas_size = if let Some(w) = self.preview_width {
+            [w, w * 9 / 16]
+        } else {
+            [rect.width(), rect.height()].map(|v| (v * pixels_per_point).round().max(1.) as usize)
+        };
+        let resized = !self.timeline.preview && self.canvas_size != Some(canvas_size);
         let mode_changed = moving != self.fast_preview
             || self.timeline.preview != self.requested_timeline_time.is_some();
-        if (self.needs_render || size != self.render_size || mode_changed)
-            && (!moving || !self.rendering || mode_changed)
+        // In sharp mode let both workers finish a frame before taking the
+        // latest pointer or playhead position. Otherwise fast input can cancel
+        // every full-resolution image before it reaches the display.
+        let pending_colour = !self.appearance.fast_motion
+            && self.colour_worker.busy
+            && self.rendered.as_ref().is_some_and(|r| {
+                self.displayed
+                    .as_ref()
+                    .is_none_or(|f| f.generation != r.generation)
+            });
+        if (self.needs_render || size != self.render_size || mode_changed || resized)
+            && (!moving || (!self.rendering && !pending_colour) || mode_changed)
             && self.formula.can_render()
         {
+            self.canvas_size = Some(canvas_size);
             self.schedule(size.0, size.1);
         }
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if !ui.ctx().input(|i| i.pointer.any_down()) {
+        if navigation::cancelled(&ctx)
+            || !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+        {
             self.zoom_drag_range = None;
+            self.pan_drag = None;
         }
         self.receive();
+        self.receive_benchmark(&ctx);
         self.receive_video();
         self.advance_queue(&ctx);
         let timing = self.video_timing();
         self.timeline.set_repeats(&self.video_options);
-        self.needs_render |= self.timeline.advance(&ctx, timing);
+        self.timeline.play_blocked = !self.formula.can_render();
+        if self.timeline.play_blocked {
+            self.timeline.pause();
+        }
+        // Resolve a press against the frame that was actually painted.
+        if !ctx.input(|i| i.pointer.any_pressed()) {
+            self.needs_render |= self.timeline.advance(&ctx, timing);
+        }
         if !self.timeline.preview && self.animate && self.animation_speed > 0.0 {
             let elapsed = self.last_animation.elapsed().as_secs_f32().min(0.1);
             self.colour_motion =
@@ -2504,15 +3166,37 @@ impl Studio {
         } else {
             self.last_animation = Instant::now();
         }
-        let prior = self.project_snapshot();
+        let prior = self.history_snapshot();
         self.history.skip = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && self.prompt.is_none()
+            && !ctx.text_edit_focused()
+            && let Some(project) = self.history.cancel()
+        {
+            ctx.stop_dragging();
+            self.stop_navigation();
+            self.path_overlay.cancel();
+            if let Err(e) = self.apply_project(project) {
+                self.project_files.status = e;
+            }
+        }
         if self.prompt.is_none() && self.checked.is_none() {
             self.history_shortcuts(&ctx);
+            if !ctx.text_edit_focused()
+                && self.mapping.is_none()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::E))
+            {
+                self.colours.effects.enabled = !self.colours.effects.enabled;
+                self.needs_colour = true;
+            }
         }
         self.backdrop(ui);
         self.toolbar(ui);
         self.receive_png(&ctx);
         self.messages(ui);
+        if self.prompt.is_none() && self.checked.is_none() && self.mapping.is_none() {
+            self.key_undo_notice(&ctx);
+        }
         let full_timeline = !self.tabbed() || ui.available_width() < 1110.;
         if full_timeline {
             self.timeline_panel(ui);
@@ -2578,15 +3262,21 @@ impl Studio {
             self.show_mapping(&ctx);
             self.show_check(&ctx);
             self.show_inspector(&ctx);
+            if self.about_open {
+                self.show_about(&ctx);
+            }
         }
-        let project = self.project_snapshot();
+        let mut project = self.history_snapshot();
         let navigating = self.navigation.moving();
+        self.reconcile_links();
         self.history.observe(
             prior,
             &project,
-            navigating || ctx.input(|i| i.pointer.any_down()),
+            navigating || ctx.input(|i| i.focused && i.pointer.any_down()),
         );
         if self.project_files.recovery.is_some() {
+            project.pan_centre = None;
+            project.pan_links = None;
             self.project_files
                 .observe(project, self.timeline.is_moving() || navigating, &ctx);
         }
@@ -2816,7 +3506,7 @@ mod tests {
         let before_re = studio.view.re.clone();
         let before_im = studio.view.im.clone();
         let span = studio.view.span();
-        studio.pan_by_slider(0.5, -0.25);
+        studio.pan_by(0.5, -0.25);
         assert_eq!(studio.view.re, before_re.add(&Fixed::from_f64(span * 0.5)));
         assert_eq!(
             studio.view.im,
@@ -2976,6 +3666,16 @@ mod tests {
         studio.timeline.open = true;
         studio.quality = 0.25;
         studio.iterations = 96;
+        studio.colours.camera.animate = true;
+        studio.colours.camera.recorded = true;
+        studio.colours.camera.keys = vec![
+            (Position::START, [12., 3., 0.89]),
+            (Position::END, [87., 23., 1.4]),
+        ];
+        studio.colours.effects.enabled = true;
+        studio.colours.effects.recorded = true;
+        studio.colours.effects.keys =
+            vec![(Position::START, [0.2; 16]), (Position::END, [0.8; 16])];
         studio.video_options.fps = 9;
         studio.video_options.seconds = 1.0;
         for (name, start, middle, end) in [("a", -0.123, -0.42, -0.61), ("b", 0.745, 0.5, 0.29)] {
@@ -3073,6 +3773,8 @@ mod tests {
         };
         let expected = fractal::render(&expected, &studio.generation, false).unwrap();
         assert_eq!(displayed.values, expected.values);
+        studio.rendered_timeline_time = studio.requested_timeline_time;
+        assert_eq!(studio.image_colours(), video.frame_colours(at));
     }
 
     #[test]

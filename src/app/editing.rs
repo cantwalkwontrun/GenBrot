@@ -4,13 +4,20 @@ use crate::timeline::Tracks;
 
 #[derive(Default)]
 pub(super) struct History {
-    undo: Vec<Project>,
-    redo: Vec<Project>,
+    undo: Vec<(Project, bool, bool)>,
+    redo: Vec<(Project, bool, bool)>,
     gesture: Option<Project>,
     pub skip: bool,
+    removed: Option<String>,
 }
 
 impl History {
+    pub fn cancel(&mut self) -> Option<Project> {
+        let origin = self.gesture.take()?;
+        self.skip = true;
+        Some(origin)
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -30,6 +37,8 @@ impl History {
         let previous = self.gesture.take().unwrap_or(previous);
         // Navigation through an animation is not a project edit.
         let mut comparable = previous.clone();
+        comparable.pan_centre = current.pan_centre.clone();
+        comparable.pan_links = current.pan_links;
         comparable.playhead = current.playhead;
         comparable.repeat_frame = current.repeat_frame;
         comparable.timeline_preview = current.timeline_preview;
@@ -41,18 +50,61 @@ impl History {
         if self.undo.len() == 48 {
             self.undo.remove(0);
         }
-        self.undo.push(previous);
+        let a = &previous.scene.colours;
+        let b = &current.scene.colours;
+        fn deleted<const N: usize>(
+            old: &crate::cinema::Keys<N>,
+            new: &crate::cinema::Keys<N>,
+        ) -> Option<crate::timeline::Position> {
+            if old.len() != new.len() + 1 {
+                return None;
+            }
+            let i = old
+                .iter()
+                .zip(new)
+                .position(|(x, y)| x != y)
+                .unwrap_or(new.len());
+            (old[i + 1..] == new[i..]).then_some(old[i].0)
+        }
+        self.removed = deleted(&a.camera.keys, &b.camera.keys)
+            .map(|p| ("Camera", p))
+            .or_else(|| deleted(&a.effects.keys, &b.effects.keys).map(|p| ("Effects", p)))
+            .map(|(name, p)| {
+                format!(
+                    "Removed {name} key at {:.6} s",
+                    previous.video.timing().seconds_at(p)
+                )
+            });
+        let captures = previous.camera_start != current.camera_start
+            || previous.camera_end != current.camera_end;
+        let links = captures && previous.pan_links != current.pan_links;
+        let origin = previous.scene.real != current.scene.real
+            || previous.scene.imaginary != current.scene.imaginary
+            || previous.scene.zoom != current.scene.zoom
+            || captures;
+        self.undo.push((previous, links, origin));
         self.redo.clear();
     }
 
     pub fn step(&mut self, undo: bool, current: Project) -> Option<Project> {
+        // Commit the active drag before selecting an undo target.
+        if let Some(origin) = self.gesture.take() {
+            self.observe(origin, &current, false);
+        }
         let (from, to) = if undo {
             (&mut self.undo, &mut self.redo)
         } else {
             (&mut self.redo, &mut self.undo)
         };
-        let project = from.pop()?;
-        to.push(current);
+        let (mut project, links, origin) = from.pop()?;
+        if !links {
+            project.pan_links = current.pan_links;
+        }
+        if !origin {
+            project.pan_centre = current.pan_centre.clone();
+        }
+        self.removed = None;
+        to.push((current, links, origin));
         self.skip = true;
         self.gesture = None;
         Some(project)
@@ -82,8 +134,29 @@ impl Mapping {
 }
 
 impl Studio {
+    pub(super) fn key_undo_notice(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.history.removed.clone() else {
+            return;
+        };
+        egui::Area::new(egui::Id::unique("undo_removed_key"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -36.))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(text);
+                        if ui.button("Undo").clicked() {
+                            self.restore_edit(true);
+                        }
+                        if ui.small_button("Dismiss").clicked() {
+                            self.history.removed = None;
+                        }
+                    });
+                });
+            });
+    }
     pub(super) fn restore_edit(&mut self, undo: bool) {
-        if let Some(project) = self.history.step(undo, self.project_snapshot()) {
+        if let Some(project) = self.history.step(undo, self.history_snapshot()) {
             if let Err(error) = self.apply_project(project) {
                 self.project_files.status = error;
             }
@@ -155,6 +228,7 @@ impl Studio {
                 self.use_gallery_scene(scene);
             } else {
                 self.formula.load(Some(map.settings));
+                self.clear_incompatible_captures();
                 self.view = View {
                     re: Fixed::zero(),
                     ..View::default()

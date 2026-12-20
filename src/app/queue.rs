@@ -26,6 +26,7 @@ pub(super) struct Queue {
     current: Option<Entry>,
     started: Option<Instant>,
     pub success: bool,
+    skip_decode: bool,
     pub recoveries: Vec<PathBuf>,
     task: Option<Task>,
     report: String,
@@ -34,11 +35,52 @@ pub(super) struct Queue {
     message: String,
 }
 
+// No file in the queue can also be another job's parent directory.
+fn reservation_path(path: &Path) -> PathBuf {
+    // File and intermediate folders may not exist yet. Normalising the
+    // existing ancestor also resolves symlinks and verbatim Windows prefixes.
+    for parent in path.ancestors() {
+        if let Ok(root) = parent.canonicalize()
+            && let Ok(tail) = path.strip_prefix(parent)
+        {
+            return root.join(tail);
+        }
+    }
+    path.to_owned()
+}
 fn same_path(a: &Path, b: &Path) -> bool {
-    a == b
-        || (cfg!(windows)
-            && a.to_string_lossy()
-                .eq_ignore_ascii_case(&b.to_string_lossy()))
+    let (a, b) = (&reservation_path(a), &reservation_path(b));
+    // Keep the checkpoint namespace reserved even when the job switches
+    // checkpoint mode during preflight or recovery.
+    let folder = |p: &Path| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(".frames");
+        PathBuf::from(s)
+    };
+    related(a, b) || related(&folder(a), b) || related(a, &folder(b))
+}
+fn related(a: &Path, b: &Path) -> bool {
+    a.ancestors().any(|p| equal_path(p, b)) || b.ancestors().skip(1).any(|p| equal_path(a, p))
+}
+fn equal_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+        let wide = |p: &Path| p.as_os_str().encode_wide().collect::<Vec<_>>();
+        let (a, b) = (wide(a), wide(b));
+        // SAFETY: both buffers remain alive and have the specified number
+        // of UTF-16 units for the duration of this synchronous comparison.
+        unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                == CSTR_EQUAL
+        }
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 impl Queue {
@@ -57,8 +99,10 @@ impl Queue {
             let success = std::mem::take(&mut self.success);
             self.history.push_front(Outcome {
                 text: format!(
-                    "{} · {elapsed:.1} s · {status}",
-                    entry.destination.display()
+                    "{} · {} · quality {} · {elapsed:.1} s · {status}",
+                    entry.destination.display(),
+                    entry.request.options.encoder.name(),
+                    entry.request.options.quality
                 ),
                 retry: (!success).then_some(entry),
                 success,
@@ -178,6 +222,7 @@ impl Studio {
         if let Some(checked) = &self.checked {
             if self.queue.checked()
                 && checked.report.problem.is_none()
+                && checked.report.fallback.is_none()
                 && !checked.storage_warning()
             {
                 let ready = self.checked.take().unwrap();
@@ -278,6 +323,11 @@ impl Studio {
             return;
         }
         let mut source = None;
+        if !self.queue.recoveries.is_empty() {
+            let mut verify = !self.queue.skip_decode;
+            ui.checkbox(&mut verify,"Check recovered video by decoding with FFmpeg").on_hover_text("Read the whole video track before saving a copy. The original is always retained.");
+            self.queue.skip_decode = !verify;
+        }
         for (i, path) in self.queue.recoveries.iter().enumerate() {
             ui.push_id(i, |ui| {
                 ui.label(format!("Finished clip · {}", path.display()));
@@ -295,13 +345,32 @@ impl Studio {
             if path.extension().is_none() {
                 path.set_extension("mp4");
             }
-            if self.queue.reserved(&path) {
+            if self.queue.reserved(&path)
+                || self
+                    .queue
+                    .destination
+                    .as_ref()
+                    .is_some_and(|p| same_path(p, &path))
+                || self
+                    .checked
+                    .as_ref()
+                    .is_some_and(|j| same_path(&j.report.destination, &path))
+            {
                 self.queue.message = "Filename already reserved.".into();
                 return;
             }
-            self.queue.launch(&ctx, true, move |_| {
-                match video::save_recovered(&source, &path) {
-                    Ok(()) => format!("Saved {}. Recovery original retained.", path.display()),
+            let decoder = (!self.queue.skip_decode).then(|| self.video_options.ffmpeg.clone());
+            self.queue.launch(&ctx, true, move |control| {
+                match video::recover_copy(&source, &path, decoder.as_deref(), control) {
+                    Ok(()) => format!(
+                        "Copied {}. {} Original retained.",
+                        path.display(),
+                        if decoder.is_some() {
+                            "Video decoded successfully."
+                        } else {
+                            "Playback unverified."
+                        }
+                    ),
                     Err(e) => format!("Could not save copy. {e}"),
                 }
             });
@@ -453,6 +522,147 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fallback_approval_survives_queue_rechecks_until_explicit_start() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Studio::with_context(&ctx);
+        s.video_options.output = dir.path().join("a.mp4").to_string_lossy().into_owned();
+        s.video_options.encoder = Encoder::Hevc;
+        s.video_options.quality = 0;
+        s.video_options.checkpoints = true;
+        s.enqueue().unwrap();
+        s.queue.current = s.queue.waiting.pop_front();
+        s.queue.running = true;
+        for file in ["a.mp4", "fresh.mp4", "repaired.mp4"] {
+            let e = s.queue.current.as_ref().unwrap();
+            let mut request = e.request.clone();
+            let mut snapshot = e.snapshot.clone();
+            let destination = dir.path().join(file);
+            request.options.output = destination.to_string_lossy().into_owned();
+            snapshot
+                .as_mut()
+                .unwrap()
+                .video
+                .output
+                .clone_from(&request.options.output);
+            s.queue.handoff(&request, &snapshot).unwrap();
+            s.checked = Some(Box::new(output::CheckedJob {
+                job: VideoJob::Export,
+                request,
+                snapshot,
+                accept_size: false,
+                report: video::Preflight {
+                    destination,
+                    frames: 10,
+                    poses: 1,
+                    peak: (0., 0),
+                    available: Some(1 << 30),
+                    checkpoint_bytes: 0,
+                    cache: String::new(),
+                    repairable: false,
+                    encoder: Encoder::Software.name().into(),
+                    fallback: Some("hardware unavailable".into()),
+                    problem: None,
+                    processors: vec![],
+                },
+            }));
+            s.advance_queue(&ctx);
+            let ready = s.checked.as_ref().unwrap();
+            assert!(s.active_video.is_none());
+            assert_eq!(ready.request.options.encoder, Encoder::Hevc);
+            assert_eq!(
+                ready.snapshot.as_ref().unwrap().video.encoder,
+                Encoder::Hevc
+            );
+        }
+        let approved = s.checked.take().unwrap().approved();
+        for o in [
+            &approved.request.options,
+            &approved.snapshot.as_ref().unwrap().video,
+        ] {
+            assert_eq!(o.encoder, Encoder::Software);
+            assert_eq!(o.quality, 20);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and a device without 8K NVENC H.264"]
+    fn fresh_name_rechecks_hardware_before_queued_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_context(&ctx);
+        let path = dir.path().join("check.mp4");
+        studio.video_options.output = path.to_string_lossy().into_owned();
+        studio.video_options.width = 7680;
+        studio.video_options.height = 4320;
+        studio.video_options.encoder = Encoder::Nvidia;
+        studio.video_options.quality = 0;
+        studio.video_options.checkpoints = true;
+        studio.video_options.set_forward_frames(2);
+        studio.backend = Backend::Cpu;
+        studio.enqueue().unwrap();
+        studio.queue.running = true;
+        studio.advance_queue(&ctx);
+        let check = |s: &mut Studio| {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while s.active_video.is_some() {
+                assert!(Instant::now() < deadline, "{}", s.video_status);
+                s.receive_video();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            s.advance_queue(&ctx);
+            let ready = s.checked.as_ref().expect("expected explicit review");
+            assert!(ready.report.fallback.is_some());
+            assert_eq!(ready.request.options.encoder, Encoder::Nvidia);
+            assert_eq!(
+                ready.snapshot.as_ref().unwrap().video.encoder,
+                Encoder::Nvidia
+            );
+            assert!(s.active_video.is_none());
+            ready.report.destination.clone()
+        };
+        assert_eq!(check(&mut studio), path);
+        let mut draw = |events| {
+            headless(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |_| studio.show_check(&ctx),
+            )
+        };
+        draw(vec![]);
+        draw(vec![]);
+        let p = draw(vec![])
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Fresh render under new name" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        draw(vec![egui::Event::PointerMoved(p), button(true)]);
+        draw(vec![button(false)]);
+        assert!(studio.active_video.is_some());
+        let fresh = check(&mut studio);
+        assert_ne!(fresh, path);
+        assert!(!fresh.exists() && !path.exists());
+    }
+
+    #[test]
     fn reserved_output_is_unique_and_captured_scene_survives_edits() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
@@ -573,5 +783,80 @@ mod tests {
         assert_eq!(app.queue.history.len(), 64);
         assert!(app.queue.history[63].text.contains("renamed.mp4"));
         assert!(app.queue.history[63].retry.is_some());
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn unicode_aliases_and_oversize_checkpoint_names_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Studio::with_context(&egui::Context::default());
+    s.video_options.output = dir.path().join("é.mp4").to_string_lossy().into_owned();
+    s.enqueue().unwrap();
+    s.video_options.output = dir.path().join("É.mp4").to_string_lossy().into_owned();
+    assert!(s.enqueue().unwrap_err().contains("already in use"));
+    s.video_options.output = dir
+        .path()
+        .join(format!("{}.mp4", "t".repeat(250)))
+        .to_string_lossy()
+        .into_owned();
+    s.video_options.checkpoints = true;
+    assert!(s.enqueue().unwrap_err().contains("Shorten"));
+    assert!(
+        video::Preflight::check(&s.video_request(None), &VideoControl::new())
+            .err()
+            .unwrap()
+            .contains("Shorten")
+    );
+}
+
+#[test]
+fn ancestor_collisions_are_symmetric_and_component_aware() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("clip.mp4");
+    let b = a.join("child.mp4");
+    let c = dir.path().join("clip.mp4.frames/child.mp4");
+    for (first, next) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a)] {
+        let mut s = Studio::with_context(&egui::Context::default());
+        s.video_options.output = first.to_string_lossy().into_owned();
+        s.enqueue().unwrap();
+        s.video_options.output = next.to_string_lossy().into_owned();
+        assert!(s.enqueue().is_err());
+        assert!(s.queue.handoff(&s.video_request(None), &None).is_err());
+        assert!(!s.queue.reserved(&dir.path().join("clip.mp4-copy.mp4")));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod preview5_queue {
+    use super::*;
+
+    #[test]
+    fn verbatim_alias_cannot_turn_a_queued_file_into_a_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Studio::with_context(&egui::Context::default());
+        let ordinary = d.path().join("movie.mp4");
+        let verbatim = d.path().canonicalize().unwrap().join("movie.mp4");
+        assert_ne!(ordinary.as_os_str(), verbatim.as_os_str());
+        s.video_options.output = verbatim.join("inside.mp4").to_string_lossy().into_owned();
+        s.enqueue().unwrap();
+        s.video_options.output = ordinary.to_string_lossy().into_owned();
+        assert!(
+            s.enqueue().is_err(),
+            "Both the verbatim child and ordinary parent file were accepted"
+        );
+    }
+
+    #[test]
+    fn trailing_directory_separator_must_not_redirect_checkpoint_inspection() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Studio::with_context(&egui::Context::default());
+        s.video_options.output = format!("{}\\", d.path().join("movie.mp4").display());
+        s.video_options.checkpoints = true;
+        let req = s.video_request(None);
+        assert!(
+            video::validate(&req).is_err(),
+            "A path ending in a directory separator was accepted"
+        );
     }
 }

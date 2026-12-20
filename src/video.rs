@@ -2,8 +2,14 @@
 //! FFmpeg encodes them; no shell is involved and existing output is protected.
 
 mod checkpoint;
+#[cfg(test)]
+pub(crate) use checkpoint::repair_resume;
+pub(crate) use checkpoint::repair_with_progress;
 mod publication;
-pub use publication::save_recovered;
+pub(crate) use publication::publication_path;
+pub use publication::recover_copy;
+#[cfg(test)]
+use publication::save_recovered;
 mod loops;
 pub use loops::blend;
 mod preflight;
@@ -28,6 +34,7 @@ const CACHE_BYTES: usize = 128 << 20;
 pub enum Encoder {
     Software,
     Nvidia,
+    Hevc,
 }
 
 impl Encoder {
@@ -35,6 +42,7 @@ impl Encoder {
         match self {
             Self::Software => "H.264 · CPU",
             Self::Nvidia => "H.264 · NVIDIA",
+            Self::Hevc => "HEVC · NVIDIA",
         }
     }
 }
@@ -44,6 +52,8 @@ pub struct VideoOptions {
     // Set only on a transient draft request. The encoder sees width × height.
     #[serde(skip)]
     pub(crate) draft_content: Option<[u32; 2]>,
+    #[serde(skip)]
+    pub(crate) source_timing: Option<Timing>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -61,6 +71,8 @@ pub struct VideoOptions {
     pub colour_speed: f32,
     pub zoom_change: f64,
     pub smooth_camera: bool,
+    #[serde(default)]
+    pub focal_path: bool,
     pub encoder: Encoder,
     #[serde(skip, default = "default_ffmpeg")]
     pub ffmpeg: String,
@@ -77,6 +89,15 @@ fn one_pass() -> u32 {
     1
 }
 
+impl VideoOptions {
+    pub fn use_software_fallback(&mut self) {
+        if self.encoder != Encoder::Software && self.quality == 0 {
+            self.quality = 20;
+        }
+        self.encoder = Encoder::Software;
+    }
+}
+
 impl Default for VideoOptions {
     fn default() -> Self {
         let root = std::env::var_os("USERPROFILE")
@@ -89,6 +110,7 @@ impl Default for VideoOptions {
             .as_millis();
         Self {
             draft_content: None,
+            source_timing: None,
             width: 1920,
             height: 1080,
             fps: 30,
@@ -103,6 +125,7 @@ impl Default for VideoOptions {
             colour_speed: 0.04,
             zoom_change: 0.0,
             smooth_camera: true,
+            focal_path: true,
             encoder: Encoder::Software,
             ffmpeg: default_ffmpeg(),
             checkpoints: false,
@@ -209,33 +232,111 @@ impl VideoRequest {
     pub fn make_draft_with_bars(&mut self, pad: bool) -> Result<(), String> {
         validate_output_name(&self.options.output)?;
         self.options.validate_settings()?;
+        self.plan_draft(pad);
+        let options = &mut self.options;
+        let output = Path::new(options.output.trim());
+        let draft = (1..=100)
+            .find_map(|i| {
+                let suffix = if i == 1 {
+                    "-draft".to_string()
+                } else {
+                    format!("-draft-{i}")
+                };
+                let path = sibling_mp4(output, &suffix);
+                (!path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&output.to_string_lossy())
+                    && !path.exists())
+                .then_some(path)
+            })
+            .ok_or("Choose another output name to reserve a separate draft.")?;
+        options.output = draft.to_string_lossy().into_owned();
+        Ok(())
+    }
+
+    // Require a sample of the recorded motion, including moves which
+    // return to their first pose between the two endpoints.
+    pub fn useful_grid(&self, minimum: u32, limit: u32) -> u32 {
+        let camera = &self.colours.camera;
+        if !camera.recorded
+            || camera.keys.len() < 3
+            || camera.keys.windows(2).all(|k| k[0].1 == k[1].1)
+        {
+            return minimum;
+        }
+        let mut opts = self.options.clone();
+        for n in minimum..=limit.min(minimum.saturating_add(256)) {
+            opts.set_forward_frames(n);
+            let timing = opts.timing();
+            let lens = |i| {
+                crate::cinema::Camera::projection(camera.timed_pose(
+                    opts.sample(i).position,
+                    timing,
+                    opts.ping_pong,
+                ))
+            };
+            let first = lens(0);
+            if camera.keys.iter().any(|(p, _)| {
+                let i = timing.frame(*p);
+                [i.saturating_sub(1), i, (i + 1).min(timing.last_frame())]
+                    .into_iter()
+                    .any(|j| lens(j) != first)
+            }) {
+                return n;
+            }
+        }
+        if limit > minimum.saturating_add(256) {
+            limit
+        } else {
+            minimum
+        }
+    }
+    // UI previews must not probe the filesystem on every redraw.
+    pub fn plan_draft(&mut self, pad: bool) {
         let options = &mut self.options;
         options.size_draft(pad);
         let ratio = options.blend_frames as f64 / options.timing().frames() as f64;
         let total = options.output_seconds();
+        let original = options.timing().frames();
+        let original_timing = options.timing();
+        options.source_timing.get_or_insert(original_timing);
         options.fps = options.fps.min(15);
         options.fit_duration(total);
+        let minimum = self
+            .colours
+            .camera
+            .minimum_frames(options.ping_pong)
+            .max(
+                if options.ping_pong
+                    || ratio > 0.
+                    || self.tracks.varies()
+                    || self.colours.has_motion()
+                {
+                    3
+                } else {
+                    2
+                },
+            )
+            .min(original);
+        let candidate = minimum.max(options.timing().frames());
+        let minimum = self.useful_grid(candidate, original);
+        let options = &mut self.options;
+        if options.timing().frames() < minimum {
+            options.set_forward_frames(minimum);
+        }
         options.blend_frames = ((ratio * f64::from(options.timing().frames())).round() as u32)
+            .max(u32::from(ratio > 0. && options.timing().frames() >= 3))
             .min(options.timing().last_frame());
         options.samples = 1;
         options.quality = 26;
         options.encoding_speed = 2;
         options.checkpoints = false;
-        let output = Path::new(options.output.trim());
-        let stem = output
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("mandelbrot");
-        let mut draft = output.with_file_name(format!("{stem}-draft.mp4"));
-        if draft.exists() {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            draft = output.with_file_name(format!("{stem}-draft-{stamp}.mp4"));
-        }
-        options.output = draft.to_string_lossy().into_owned();
-        Ok(())
+    }
+
+    pub fn draft_stretched(&self) -> bool {
+        self.options.source_timing.is_some_and(|source| {
+            self.timing().seconds_at(Position::END) > source.seconds_at(Position::END)
+        })
     }
 
     pub fn timing(&self) -> Timing {
@@ -249,22 +350,123 @@ impl VideoRequest {
                 .all(|zoom| (0.0..=MAX_FORMULA_ZOOM).contains(zoom))
     }
 
+    pub fn centre_step(&self, index: u32) -> f64 {
+        let timing = self.timing();
+        if index >= self.options.output_frames().saturating_sub(1) {
+            return 0.;
+        }
+        let camera = |i| {
+            let p = self.options.sample(i).position;
+            let t = if self.options.smooth_camera {
+                Interpolation::Smooth.apply(p.fraction())
+            } else {
+                p.fraction()
+            };
+            (p, self.camera_view(t))
+        };
+        let (_, a) = camera(index);
+        let (p, b) = camera(index + 1);
+        let lens = crate::cinema::Camera::projection(self.colours.camera.timed_pose(
+            p,
+            timing,
+            self.options.ping_pong,
+        ));
+        let [x, y] = lens.inverse(b.re.sub(&a.re).to_f64(), b.im.sub(&a.im).to_f64());
+        x.hypot(y) * self.options.height as f64 / b.span()
+    }
+    pub fn peak_step(&self) -> (f64, u32) {
+        self.peak_with_limit(512)
+    }
+    fn peak_with_limit(&self, limit: u32) -> (f64, u32) {
+        let last = self.timing().last_frame();
+        if last == 0 || (self.start.re == self.end.re && self.start.im == self.end.im) {
+            return (0., 0);
+        }
+        // All subsequent cycles share the same geometry. Include the seam
+        // when another cycle follows, and evaluate both destination scales.
+        let end = self
+            .options
+            .repeats()
+            .cycle(self.timing())
+            .min(self.options.output_frames() - 1);
+        let stride = end.div_ceil(limit).max(1) as usize;
+        (0..end)
+            .step_by(stride)
+            .chain([last - 1, last, end - 1].into_iter().filter(|&i| i < end))
+            .map(|i| (self.centre_step(i), i))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+    }
+    pub fn camera_view(&self, t: f64) -> View {
+        if !self.options.focal_path || (self.start.zoom - self.end.zoom).abs() < 1e-9 {
+            return self.start.interpolate(&self.end, t);
+        }
+        // Parameterise by visible span. Compute the residual from the tight
+        // end in fixed point so 1 - 10^-180 never rounds away the motion.
+        let (wide, tight, u) = if self.start.zoom < self.end.zoom {
+            (&self.start, &self.end, t)
+        } else {
+            (&self.end, &self.start, 1. - t)
+        };
+        if u <= 0. {
+            return wide.clone();
+        }
+        if u >= 1. {
+            return tight.clone();
+        }
+        let log = (tight.zoom - wide.zoom) * std::f64::consts::LN_10;
+        let w = (-u * log).exp() * (-((u - 1.) * log).exp_m1()) / (-(-log).exp_m1());
+        let f = crate::fixed::Fixed::from_f64(w.clamp(0., 1.));
+        View {
+            re: tight.re.add(&wide.re.sub(&tight.re).mul(&f)),
+            im: tight.im.add(&wide.im.sub(&tight.im).mul(&f)),
+            zoom: wide.zoom + (tight.zoom - wide.zoom) * u,
+            lens: wide.lens,
+        }
+    }
+
     pub fn geometry_at(&self, position: Position) -> (View, Option<Formula>) {
         let mut formula = self.formula.clone();
         if let Some(formula) = &mut formula {
             self.tracks.apply(formula, position);
         }
+        (self.pose(position), formula)
+    }
+
+    fn pose(&self, position: Position) -> View {
         let t = position.fraction();
         let t = if self.options.smooth_camera {
             Interpolation::Smooth.apply(t)
         } else {
             t
         };
-        (self.start.interpolate(&self.end, t), formula)
+        let mut view = self.camera_view(t);
+        view.lens = crate::cinema::Camera::projection(self.colours.camera.timed_pose(
+            position,
+            self.timing(),
+            self.options.ping_pong,
+        ));
+        view
+    }
+
+    // Count exact sampled transforms, omitting an endpoint fully replaced
+    // by the loop blend. Return trips reuse the same source poses.
+    pub fn distinct_poses(&self) -> usize {
+        if !self.colours.camera.moving() && same_view(&self.start, &self.end) {
+            return 1;
+        }
+        let n = self.timing().frames() - u32::from(self.options.active_blend() > 0);
+        let mut poses = std::collections::HashSet::new();
+        for i in 0..n {
+            let v = self.pose(self.timing().position(i));
+            let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
+            poses.insert((v.re.0, v.im.0, bits(v.zoom), v.lens.0.map(bits)));
+        }
+        poses.len()
     }
 
     fn static_geometry(&self) -> bool {
-        same_view(&self.start, &self.end) && !self.tracks.varies()
+        !self.colours.camera.moving() && same_view(&self.start, &self.end) && !self.tracks.varies()
     }
 
     pub fn frame_request(&self, position: Position) -> RenderRequest {
@@ -303,11 +505,26 @@ impl VideoRequest {
         control: &VideoControl,
         out: &mut impl Write,
     ) -> Result<String, String> {
+        self.write_region(position, control, out, None)
+    }
+
+    // Render only the required rows. Keep their original width until after
+    // effects so grain, vignetting and horizontal kernels match export.
+    pub(crate) fn write_region(
+        &self,
+        position: Position,
+        control: &VideoControl,
+        out: &mut impl Write,
+        centre: Option<[usize; 2]>,
+    ) -> Result<String, String> {
         let job = self.frame_request(position);
         job.check_precision()?;
         let renderer = fractal::RowRenderer::new(self.backend, &job, &control.generation);
         let colours = self.frame_colours(position);
         if self.options.draft_content.is_some() {
+            if centre.is_some() {
+                return Err("Compare the full output instead of a padded draft.".into());
+            }
             // Padding is confined to small drafts. The full-size camera and
             // export settings stay untouched, including the preview aspect.
             let field = renderer
@@ -328,24 +545,37 @@ impl VideoRequest {
                 .map_err(|e| format!("Could not write draft. {e}"))?;
             return Ok(field.renderer);
         }
+        let [width, height] = centre.unwrap_or([job.width, job.height]);
+        if width == 0 || height == 0 || width > job.width || height > job.height {
+            return Err("Invalid comparison area".into());
+        }
+        let top = (job.height - height) / 2;
+        let left = (job.width - width) / 2;
         let rows = fractal::strip_height(job.width, job.samples);
         let mut backend = String::new();
-        for start in (0..job.height).step_by(rows) {
+        for start in (top..top + height).step_by(rows) {
             let field = renderer
-                .render(start..(start + rows).min(job.height), false)
+                .render(start..(start + rows).min(top + height), false)
                 .ok_or("Export cancelled.")?;
             if backend.is_empty() {
                 backend.clone_from(&field.renderer);
             } else if backend != field.renderer {
                 backend = "Mixed CPU and GPU".into();
             }
-            let pixels = fractal::colourise(&field, &colours);
+            let pixels = fractal::colourise_rows(&field, &colours, start, job.height);
             drop(field);
             if control.is_cancelled() {
                 return Err("Export cancelled.".into());
             }
-            out.write_all(&pixels)
-                .map_err(|e| format!("Could not write frame pixels. {e}"))?;
+            if width == job.width {
+                out.write_all(&pixels)
+                    .map_err(|e| format!("Could not write frame pixels. {e}"))?;
+            } else {
+                for row in pixels.chunks_exact(4 * job.width) {
+                    out.write_all(&row[4 * left..4 * (left + width)])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
         }
         Ok(backend)
     }
@@ -373,11 +603,18 @@ impl VideoRequest {
     }
 
     pub fn frame_colours(&self, position: Position) -> ColourSettings {
-        colour_at(
-            &self.colours,
-            self.options.colour_speed,
-            self.timing().seconds_at(position),
-        )
+        let mut seconds = self.timing().seconds_at(position);
+        let frame = if let Some(source) = self.options.source_timing {
+            if self.draft_stretched() {
+                seconds = source.seconds_at(position);
+            }
+            ((seconds * source.fps as f64).round() as u32).min(source.last_frame())
+        } else {
+            self.timing().frame(position)
+        };
+        let mut colours = colour_at(&self.colours, self.options.colour_speed, seconds);
+        colours.effects.at(position, frame);
+        colours
     }
 }
 
@@ -434,7 +671,47 @@ pub fn validate_render(request: &VideoRequest) -> Result<(), String> {
     request.options.validate_settings()
 }
 
+fn validate_destination(options: &VideoOptions) -> Result<(), String> {
+    validate_output_name(&options.output)?;
+    if options.checkpoints {
+        publication::validate_name(&checkpoint_dir(&options.output))
+            .map_err(|e| format!("Shorten the checkpoint filename. {e}"))?;
+    }
+    Ok(())
+}
+
+// Leave room for the checkpoint directory, even when checkpoints are
+// enabled later. Count both Windows UTF-16 units and Unix component bytes.
+pub(crate) fn sibling_mp4(output: &Path, suffix: &str) -> PathBuf {
+    let mut stem = output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("genbrot")
+        .to_owned();
+    let budget = 255usize.saturating_sub(suffix.len() + ".mp4.frames".len());
+    while if cfg!(windows) {
+        stem.encode_utf16().count() > budget
+    } else {
+        stem.len() > budget
+    } {
+        if stem.pop().is_none() {
+            break;
+        }
+    }
+    output.with_file_name(format!("{stem}{suffix}.mp4"))
+}
+
+pub(crate) fn checkpoint_dir(output: &str) -> PathBuf {
+    PathBuf::from(format!("{}.frames", output.trim()))
+}
+
 fn validate_output_name(output: &str) -> Result<(), String> {
+    if matches!(
+        output.trim().rsplit(['/', '\\']).next(),
+        Some("" | "." | "..")
+    ) {
+        return Err("Choose a file ending in .mp4, without a trailing directory separator.".into());
+    }
     let path = Path::new(output.trim());
     publication::validate_name(path)?;
     if path.file_stem().is_none()
@@ -454,7 +731,7 @@ pub(crate) fn validate(request: &VideoRequest) -> Result<(), String> {
         return Err("Enter an FFmpeg executable and an output filename.".into());
     }
     let path = Path::new(options.output.trim());
-    validate_output_name(&options.output)?;
+    validate_destination(options)?;
     if path.exists() {
         return Err("The output file already exists. Choose a new filename.".into());
     }
@@ -474,6 +751,25 @@ pub fn format_duration(value: Duration) -> String {
         60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
         _ => format!("{}h {:02}m", seconds / 3600, (seconds / 60) % 60),
     }
+}
+
+pub fn memory_estimate(o: &VideoOptions) -> String {
+    let pixels = u64::from(o.width) * u64::from(o.height);
+    let rgba = pixels * 4;
+    let samples = (rgba * (o.samples * o.samples) as u64).min(128 << 20);
+    let work = rgba * (if o.active_blend() > 0 { 2 } else { 1 }) + samples;
+    // Approximate codec buffering only. The thread count and lookahead
+    // depend on the FFmpeg build and preset.
+    let buffered = match o.encoder {
+        Encoder::Software => [16, 48, 112, 128, 144][(o.encoding_speed.clamp(1, 5) - 1) as usize],
+        _ => 16,
+    };
+    let codec = pixels * 3 / 2 * buffered;
+    format!(
+        "Estimated buffers · {:.0} MiB render + {:.0} MiB encoder (approx.)",
+        work as f64 / 1048576.,
+        codec as f64 / 1048576.
+    )
 }
 
 pub fn estimate(request: &VideoRequest, control: &VideoControl) -> Result<String, String> {
@@ -543,8 +839,9 @@ pub fn estimate(request: &VideoRequest, control: &VideoControl) -> Result<String
     if measured_on_cpu && measured_on_gpu {
         processor = "GPU and CPU fallback".into();
     }
+    let memory = memory_estimate(&request.options);
     Ok(format!(
-        "Estimated render time {duration} · {processor} from {measured} sample frames. Encoding and checkpoint reads and writes add time."
+        "Estimated render time {duration} · {processor} from {measured} sample frames. Encoding and checkpoint reads and writes add time. {memory}"
     ))
 }
 
@@ -567,37 +864,63 @@ fn check_mp4_header(path: &Path) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read video. {e}"))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     let invalid = "Incomplete MP4. Check the FFmpeg executable and output drive.";
-    let (mut offset, mut movie, mut media) = (0u64, false, false);
-    // Walk top-level boxes without reading a multi-gigabyte video into RAM.
-    while offset < len {
-        let mut header = [0; 8];
-        file.seek(std::io::SeekFrom::Start(offset))
-            .map_err(|_| invalid)?;
-        file.read_exact(&mut header).map_err(|_| invalid)?;
-        let kind = &header[4..];
-        if offset == 0 && kind != b"ftyp" {
-            return Err(invalid.into());
-        }
-        let (size, header_len) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
-            0 => (len - offset, 8),
-            1 => {
-                let mut extended = [0; 8];
-                file.read_exact(&mut extended).map_err(|_| invalid)?;
-                (u64::from_be_bytes(extended), 16)
+    // Only descend through the standard movie -> track -> media path.
+    // Bound both nesting and work, and never seek beyond a parent box.
+    fn boxes(
+        file: &mut std::fs::File,
+        mut pos: u64,
+        end: u64,
+        level: usize,
+        budget: &mut usize,
+    ) -> std::io::Result<bool> {
+        let mut found = false;
+        let mut data = false;
+        while pos < end {
+            if *budget == 0 || end - pos < 8 {
+                return Err(std::io::ErrorKind::InvalidData.into());
             }
-            size => (u64::from(size), 8),
-        };
-        if size < header_len || size > len - offset || (offset == 0 && size < header_len + 8) {
-            return Err(invalid.into());
+            *budget -= 1;
+            file.seek(std::io::SeekFrom::Start(pos))?;
+            let mut header = [0; 8];
+            file.read_exact(&mut header)?;
+            let kind = &header[4..];
+            let (size, skip) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+                0 => (end - pos, 8),
+                1 => {
+                    if end - pos < 16 {
+                        return Err(std::io::ErrorKind::InvalidData.into());
+                    }
+                    let mut extended = [0; 8];
+                    file.read_exact(&mut extended)?;
+                    (u64::from_be_bytes(extended), 16)
+                }
+                size => (u64::from(size), 8),
+            };
+            if size < skip || size > end - pos || (pos == 0 && (kind != b"ftyp" || size < skip + 8))
+            {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if level == 0 && kind == b"mdat" && size > skip {
+                data = true;
+            }
+            if level < 3 && kind == [b"moov", b"trak", b"mdia"][level] {
+                found |= boxes(file, pos + skip, pos + size, level + 1, budget)?;
+            } else if level == 3 && kind == b"hdlr" && size >= skip + 24 {
+                let mut handler = [0; 12];
+                file.read_exact(&mut handler)?;
+                found |= &handler[8..] == b"vide";
+            }
+            pos += size;
         }
-        movie |= kind == b"moov" && size >= header_len + 8;
-        media |= kind == b"mdat" && size > header_len;
-        offset += size;
+        Ok(found && (level != 0 || data))
     }
-    if movie && media {
+    let mut budget = 65536;
+    if boxes(&mut file, 0, len, 0, &mut budget).unwrap_or(false) {
         Ok(())
     } else {
-        Err(invalid.into())
+        Err(format!(
+            "{invalid} A video track and media data are required."
+        ))
     }
 }
 
@@ -636,12 +959,23 @@ fn configure_encoder(cmd: &mut Command, options: &VideoOptions) {
             cmd.args(["-c:v", "libx264", "-preset", speed, "-crf"])
                 .arg(options.quality.to_string());
         }
-        Encoder::Nvidia => {
-            cmd.args(["-c:v", "h264_nvenc", "-preset"])
-                .arg(format!("p{}", options.encoding_speed))
-                .args(["-rc", "vbr", "-cq"])
-                .arg(options.quality.to_string())
-                .args(["-b:v", "0"]);
+        Encoder::Nvidia | Encoder::Hevc => {
+            if options.encoder == Encoder::Hevc {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
+            cmd.args([
+                "-c:v",
+                if options.encoder == Encoder::Hevc {
+                    "hevc_nvenc"
+                } else {
+                    "h264_nvenc"
+                },
+                "-preset",
+            ])
+            .arg(format!("p{}", options.encoding_speed))
+            .args(["-rc", "vbr", "-cq"])
+            .arg(options.quality.to_string())
+            .args(["-b:v", "0"]);
         }
     }
     #[cfg(windows)]
@@ -739,6 +1073,11 @@ where
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create output folder: {e}"))?;
+    let absolute = publication_path(&output)?;
+    let parent = absolute
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(parent);
     let temporary = tempfile::Builder::new()
         .prefix(".mandelbrot-video-")
         .suffix(".mp4")
@@ -754,7 +1093,6 @@ where
     let mut stdin = child.stdin.take().ok_or("Could not open FFmpeg input.")?;
     let child = Arc::new(Mutex::new(child));
     let monitor = monitor_cancellation(Arc::clone(&control), Arc::clone(&child));
-    let timing = request.timing();
     let frames = options.output_frames();
     let cache = request.cache_geometry();
     let mut cached: Option<Rendered> = None;
@@ -768,9 +1106,14 @@ where
             if control.is_cancelled() {
                 return Err("Export cancelled.".into());
             }
-            let source = options.repeats().source(timing, index);
-            let position = timing.position(source);
-            if !cache && checkpoints.is_none() && options.active_blend() == 0 {
+            let sample = options.sample(index);
+            let source = sample.source;
+            let position = sample.position;
+            if sample.blend == 1. {
+                stdin
+                    .write_all(&first)
+                    .map_err(|e| format!("FFmpeg stopped accepting frames: {e}"))?;
+            } else if !cache && checkpoints.is_none() && options.active_blend() == 0 {
                 renderer = request.write_frame(position, &control, &mut stdin)?;
             } else {
                 let mut rgba = if let Some(previous) =
@@ -803,7 +1146,7 @@ where
                 if index == 0 && options.active_blend() > 0 {
                     first.clone_from(&rgba);
                 }
-                let weight = options.blend_weight(source);
+                let weight = sample.blend;
                 if weight > 0. {
                     blend(&mut rgba, &first, weight);
                 }
@@ -1036,7 +1379,7 @@ mod tests {
 
     #[test]
     fn strips_match_the_full_camera_and_palette_and_stop_on_cancel() {
-        let request = VideoRequest {
+        let mut request = VideoRequest {
             backend: Backend::Cpu,
             start: View::default(),
             end: View {
@@ -1055,6 +1398,9 @@ mod tests {
             tracks: Tracks::default(),
         };
         let control = VideoControl::new();
+        request.colours.camera.animate = true;
+        request.colours.effects.enabled = true;
+        request.colours.effects.levels.fill(0.65);
         let pos = request.timing().position(3);
         let full = request.render_frame(pos, &control).unwrap();
         let expected = fractal::colourise(&full, &request.frame_colours(pos));
@@ -1297,3 +1643,35 @@ mod tests {
         assert_eq!(std::fs::read(kept).unwrap(), std::fs::read(fresh).unwrap());
     }
 }
+
+#[test]
+fn preview5_destination_and_fallback() {
+    let mut options = VideoOptions {
+        encoder: Encoder::Nvidia,
+        quality: 0,
+        ..Default::default()
+    };
+    options.use_software_fallback();
+    assert_eq!(options.quality, 20);
+    options.quality = 0;
+    options.use_software_fallback();
+    assert_eq!(options.quality, 0);
+    for stem in ["x".repeat(240), "🌅".repeat(120)] {
+        let p = sibling_mp4(Path::new(&format!("{stem}.mp4")), "-1797787966099");
+        assert!(p.to_str().unwrap().ends_with("-1797787966099.mp4"));
+        assert!(
+            checkpoint_dir(p.to_str().unwrap())
+                .to_string_lossy()
+                .encode_utf16()
+                .count()
+                <= 255
+        );
+        validate_output_name(p.to_str().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod test_export;
+
+#[cfg(test)]
+include!("video/audit_video.rs");

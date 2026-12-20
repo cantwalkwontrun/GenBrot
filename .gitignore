@@ -4,9 +4,13 @@
 *.frames/
 *.png
 !/assets/genbrot.png
+!/assets/genbrot-ui.png
+!/assets/genbrot-logo.png
+!/assets/genbrot-about.png
 !/assets/GenBrot-designs.png
 /assets/GenBrot-icons.zip
 *.mandelbrot
+!/examples/Twilight.mandelbrot
 *.mandelbrot.lock
 *.pdb
 *.exe

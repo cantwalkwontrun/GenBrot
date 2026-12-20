@@ -57,7 +57,7 @@ impl Default for Repeats {
 }
 
 impl Repeats {
-    fn cycle(self, timing: Timing) -> u32 {
+    pub(crate) fn cycle(self, timing: Timing) -> u32 {
         if self.ping_pong && timing.frames() > 1 {
             // Omit both duplicated turning points: A B C D C B | A B ...
             timing.last_frame().saturating_mul(2)

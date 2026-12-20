@@ -18,6 +18,17 @@ fn space(bytes: u64) -> String {
 }
 
 impl CheckedJob {
+    pub(super) fn approved(mut self) -> Self {
+        if self.report.fallback.is_some() {
+            self.request.options.use_software_fallback();
+            if let Some(s) = &mut self.snapshot {
+                s.video.encoder = Encoder::Software;
+                s.video.quality = self.request.options.quality;
+            }
+        }
+        self
+    }
+
     pub(super) fn storage_warning(&self) -> bool {
         self.report
             .available
@@ -41,8 +52,9 @@ impl CheckedJob {
                 "Draft image {w} × {h} centred with black bars. Full export is unchanged."
             ));
         }
-        if options.active_blend() > 0 {
-            ui.label(format!("Loop blend · {} frames", options.active_blend()));
+        ui.small(format!("{} distinct camera poses", check.poses));
+        if let Some(summary) = options.blend_summary() {
+            ui.colored_label(ui.visuals().warn_fg_color, summary);
         }
         if options.repeat_count > 1 || options.ping_pong {
             ui.label(format!(
@@ -56,9 +68,41 @@ impl CheckedJob {
                 }
             ));
         }
+        let (jump, index) = check.peak;
+        if jump > options.height as f64 * 0.25 {
+            ui.colored_label(ui.visuals().warn_fg_color,format!("Large camera jump near frame {} · {:.2e} px. Check captures, duration and focal path.",index+2,jump));
+        }
+        if let Some(reason) = &check.fallback {
+            let mut software = options.clone();
+            software.use_software_fallback();
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("Hardware encoder unavailable. Review software H.264 at CRF {} before starting.",software.quality),
+            )
+            .on_hover_text(reason);
+        }
         ui.label(format!("{} encoder test passed", check.encoder));
+        let mut effective = options.clone();
+        if check.fallback.is_some() {
+            effective.use_software_fallback();
+        }
+        ui.small(video::memory_estimate(&effective));
+        if let Some(source) = options.source_timing {
+            let duration = f64::from(options.repeats().frames(source)) / f64::from(source.fps);
+            ui.small(format!(
+                "Source {duration:.3} s · draft {:.3} s",
+                options.output_seconds()
+            ));
+            if self.request.draft_stretched() {
+                ui.small("Camera, palette and effects are stretched together to fit this draft.");
+            }
+        }
         for processor in &check.processors {
-            ui.small(processor);
+            if processor.contains("fallback") || processor.contains("uniform formula") {
+                ui.colored_label(ui.visuals().warn_fg_color, processor);
+            } else {
+                ui.small(processor);
+            }
         }
         ui.label(format!("Checkpoints   {}", check.cache));
         if options.checkpoints {
@@ -88,8 +132,182 @@ impl CheckedJob {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct PoseGrid {
+    start: View,
+    end: View,
+    camera: crate::cinema::Camera,
+    timing: Timing,
+    ping: bool,
+    focal: bool,
+    smooth: bool,
+    blend: bool,
+}
+
+// Each spoke shows the sampled camera orientation. Bound drawing cost
+// independently of clip duration, but inspect every active key.
+fn pose_strip(ui: &mut egui::Ui, request: &VideoRequest, label: &str) {
+    let o = &request.options;
+    let timing = o.timing();
+    let cam = &request.colours.camera;
+    let effects = &request.colours.effects;
+    let mut keys = Vec::new();
+    if cam.recorded {
+        keys.extend(cam.keys.iter().map(|k| k.0));
+    }
+    if effects.enabled && effects.recorded {
+        keys.extend(effects.keys.iter().map(|k| k.0));
+    }
+    for name in request.tracks.names() {
+        if let Some(track) = request.tracks.track(name) {
+            keys.extend(track.keys().iter().map(|k| k.position));
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let missed = |p| o.sample(timing.frame(p)).position != p;
+    let count = keys.iter().filter(|p| missed(**p)).count();
+    ui.small(format!(
+        "{label} · {} frames · {} fps",
+        timing.frames(),
+        timing.fps
+    ));
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.), egui::Sense::hover());
+    let paint = ui.painter_at(rect);
+    paint.rect_filled(rect, 4., ui.visuals().extreme_bg_color);
+    let rail = rect.shrink(8.);
+    let x = |f: f64| rail.left() + rail.width() * f as f32;
+    let steps = timing.last_frame().min((rail.width() / 13.).max(1.) as u32);
+    for j in 0..=steps {
+        let i = (j as f64 * timing.last_frame() as f64 / steps.max(1) as f64).round() as u32;
+        let sample = o.sample(i);
+        let [angle, _, zoom] = cam.timed_pose(sample.position, timing, o.ping_pong);
+        let centre = egui::pos2(x(timing.position(i).fraction()), rect.center().y + 3.);
+        let tint = if sample.blend == 1. {
+            Color32::LIGHT_RED
+        } else if sample.transition() {
+            Color32::GOLD
+        } else {
+            ui.visuals().hyperlink_color
+        };
+        paint.circle_stroke(centre, 5., (1., tint));
+        paint.line_segment(
+            [
+                centre,
+                centre + egui::Vec2::angled(angle.to_radians()) * (4. + zoom).min(6.),
+            ],
+            (1.5, tint),
+        );
+    }
+    for p in keys {
+        let colour = if missed(p) {
+            Color32::GOLD
+        } else {
+            Color32::LIGHT_GREEN
+        };
+        paint.vline(
+            x(p.fraction()),
+            rect.top() + 2. ..=rect.top() + 10.,
+            (2., colour),
+        );
+    }
+    if let Some(pos) = response.hover_pos() {
+        let i = timing.frame(crate::timeline::Position::from_fraction(
+            ((pos.x - rail.left()) / rail.width().max(1.)).clamp(0., 1.) as f64,
+        ));
+        let sample = o.sample(i);
+        let view = request.geometry_at(sample.position).0;
+        let [angle, tilt, lens] = cam.timed_pose(sample.position, timing, o.ping_pong);
+        response.on_hover_text(format!("Frame {} · {angle:.1}° · tilt {tilt:.1}° · lens {lens:.2}×\nZoom 10^{:.3} · {:.1}% frame 1",i+1,view.zoom,sample.blend*100.));
+    }
+    if count > 0 {
+        ui.colored_label(ui.visuals().warn_fg_color,format!("{count} key times between samples or replaced. Increase FPS or move keys onto frames."));
+    }
+}
 impl Studio {
+    pub(super) fn camera_summary(&self, ui: &mut egui::Ui) {
+        if let Some(text) = self.video_options.blend_summary() {
+            ui.small(text);
+        }
+        let request = self.video_request(None);
+        ui.collapsing("Compare source and draft poses",|ui|{
+            pose_strip(ui,&request,"Source");
+            let mut draft=request.clone();draft.plan_draft(self.pad_drafts);
+            pose_strip(ui,&draft,"Draft");
+            ui.small("Spokes show rotation. Green ticks mark sampled keys, gold ticks mark missed keys. Gold poses blend and red poses repeat frame 1. Long clips show selected poses.");
+            let min=self.active_minimum();
+            ui.small(format!("Minimum forward duration · {min} frames · {:.3} s",min as f64/request.options.fps as f64));
+        });
+        let grid = PoseGrid {
+            start: request.start.clone(),
+            end: request.end.clone(),
+            camera: self.colours.camera.clone(),
+            timing: request.timing(),
+            ping: request.options.ping_pong,
+            focal: request.options.focal_path,
+            smooth: request.options.smooth_camera,
+            blend: request.options.active_blend() > 0,
+        };
+        let id = ui.make_persistent_id("sampled_camera_poses");
+        let cached = ui.data(|d| d.get_temp::<(PoseGrid, usize)>(id));
+        if let Some((old, n)) = cached
+            && old == grid
+        {
+            ui.small(format!("{n} distinct camera poses · {} source frames",request.timing().frames()))
+                .on_hover_text("Exact camera transforms used by the clip. A fully replaced final frame is excluded. Repeats reuse source frames.");
+        } else if ui.small_button("Count camera poses").clicked() {
+            let count = request.distinct_poses();
+            ui.data_mut(|d| d.insert_temp(id, (grid, count)));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn export_summary(&mut self, ui: &mut egui::Ui, draft: bool) {
+        let mut req = self.video_request(None);
+        if draft {
+            req.plan_draft(self.pad_drafts);
+        }
+        let o = &req.options;
+        let label = if draft { "Draft" } else { "Full export" };
+        ui.small(format!(
+            "{label} · {} × {} · {} fps · {} · {:.3} s",
+            o.width,
+            o.height,
+            o.fps,
+            o.encoder.name(),
+            o.output_seconds()
+        ));
+        if draft && req.draft_stretched() {
+            ui.small(format!(
+                "Source {:.3} s · draft stretches the motion and effects together.",
+                self.video_options.output_seconds()
+            ));
+            let target = self.video_options.stretch_target(o.output_seconds());
+            if target.output_seconds() <= self.video_options.output_seconds() {
+                return;
+            }
+            ui.small(format!(
+                "Achievable duration · {:.3} s",
+                target.output_seconds()
+            ));
+            if ui.small_button("Stretch timeline to fit draft")
+                .on_hover_text("Lengthen the project to match the draft duration at full frame rate. Undo restores your original timing.")
+                .clicked() {
+                self.stretch_to_draft(o.output_seconds());
+            }
+        }
+    }
+
+    fn stretch_to_draft(&mut self, seconds: f64) {
+        self.video_options = self.video_options.stretch_target(seconds);
+        self.fit_automation();
+        self.timeline.retime(self.video_timing());
+        self.needs_render |= self.timeline.preview;
+    }
+
     pub(super) fn repeat_controls(&mut self, ui: &mut egui::Ui) {
+        let minimum = self.active_minimum();
         let options = &mut self.video_options;
         ui.label("Repeat count (total plays)");
         ui.add(egui::Slider::new(
@@ -114,7 +332,9 @@ impl Studio {
                 )
                 .clicked()
             {
-                options.fit_duration(self.fit_target);
+                let mut target = options.clone();
+                target.fit_duration(self.fit_target);
+                options.set_forward_frames(target.timing().frames().max(minimum));
             }
         });
         if !options.ping_pong && options.timing().frames() > 1 {
@@ -139,15 +359,16 @@ impl Studio {
                 self.formula.can_render()
                     && self.inspect.pending.is_none()
                     && self.active_video.is_none(),
-                egui::Button::new("Compare first and last frames"),
+                egui::Button::new("Inspect loop and effects"),
             )
             .clicked()
         {
-            self.inspect_frames(ui.ctx(), false, true);
+            self.inspect_frames(ui.ctx(), Inspection::Endpoints);
         }
     }
 
     pub(super) fn confirm_export(&mut self, ctx: &egui::Context, job: CheckedJob) {
+        let job = job.approved();
         self.run_video(ctx, job.job, job.request, job.snapshot, false);
     }
 
@@ -157,6 +378,7 @@ impl Studio {
         };
         let mut start = false;
         let mut fresh = false;
+        let mut repair = false;
         let mut cancel = false;
         let accent = self.appearance.theme.accent();
         let surface = ctx.global_style().visuals.window_fill;
@@ -177,6 +399,18 @@ impl Studio {
                 .max_height((ctx.content_rect().height() - 190.).max(80.))
                 .show(ui, |ui| ready.show_report(ui, warn));
             ui.separator();
+            let o=&ready.request.options;
+            let name=ready.report.destination.file_name().unwrap_or_default().to_string_lossy();
+            ui.add(egui::Label::new(format!("{name} · {} × {} · {}",o.width,o.height,ready.report.encoder)).truncate()).on_hover_text(ready.report.destination.display().to_string());
+            let uses=|name:&str|ready.report.processors.iter().any(|p|p.split_once("  ·  ").map_or(p.as_str(),|(_,reason)|reason).starts_with(name));
+            let cpu=uses("CPU");
+            let gpu=uses("GPU");
+            let precision=match (cpu,gpu) {
+                (true,true)=>"Mixed precision · GPU and CPU",
+                (false,true)=>"GPU · single precision",
+                _=>"CPU · double precision or deep zoom"
+            };
+            ui.small(format!("Sampled frames · {precision}"));
             ui.horizontal_wrapped(|ui| {
                 let allowed = ready.report.problem.is_none() && (!warn || ready.accept_size);
                 let label = RichText::new("Start export").strong().color(surface);
@@ -184,20 +418,24 @@ impl Studio {
                     .add_enabled(allowed, egui::Button::new(label).fill(accent))
                     .clicked();
                 fresh = ui.button("Fresh render under new name").clicked();
+                if ready.report.repairable && ready.snapshot.is_some(){
+                    repair=ui.button("Back up and rebuild resume project").on_hover_text("Preserve the damaged file as a .bak and rebuild it from this matching project. The frame files stay intact.").clicked();
+                }
                 cancel = ui.button("Cancel").clicked();
             });
         });
         if start {
             self.confirm_export(ctx, *ready);
+        } else if repair {
+            self.spawn_video(ctx, ready.job, ready.request, ready.snapshot, true, true);
         } else if fresh {
             let path = Path::new(&ready.report.destination);
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
-            let output = path
-                .with_file_name(format!("{stem}-{stamp}.mp4"))
+            let output = video::sibling_mp4(path, &format!("-{stamp}"))
                 .to_string_lossy()
                 .into_owned();
             ready.request.options.output.clone_from(&output);
@@ -219,35 +457,184 @@ struct Image {
     frame: Arc<colour_worker::Frame>,
 }
 
+// Keep one reduced, unprocessed frame. Reapply time-dependent effects on
+// the export clock without rerendering the fractal or caching a whole movie.
+struct EffectPlayback {
+    request: VideoRequest,
+    base: Vec<u8>,
+    size: [usize; 2],
+}
+impl EffectPlayback {
+    fn new(mut request: VideoRequest, control: &VideoControl) -> Result<Self, String> {
+        let scale = (512. / request.options.width as f64)
+            .min(288. / request.options.height as f64)
+            .min(1.);
+        request.options.width = ((request.options.width as f64 * scale).round() as u32).max(1);
+        request.options.height = ((request.options.height as f64 * scale).round() as u32).max(1);
+        request.options.samples = 1;
+        let start = crate::timeline::Position::START;
+        let field = request.render_frame(start, control)?;
+        let mut colours = request.frame_colours(start);
+        colours.effects.enabled = false;
+        let base = fractal::colourise(&field, &colours);
+        Ok(Self {
+            request,
+            base,
+            size: [field.width, field.height],
+        })
+    }
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        clock: &mut Option<Instant>,
+        texture: &mut Option<(u32, TextureHandle)>,
+    ) {
+        let opts = &self.request.options;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(if clock.is_some() {
+                    "Stop effects preview"
+                } else {
+                    "Play effects at export speed"
+                })
+                .clicked()
+            {
+                *clock = if clock.is_some() {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
+            }
+            ui.small(format!(
+                "{} fps · effects only on a fixed, reduced first frame",
+                opts.fps
+            ));
+        });
+        let Some(start) = clock else { return };
+        let output = ((start.elapsed().as_secs_f64() * opts.fps as f64) as u64
+            % opts.output_frames() as u64) as u32;
+        let sample = opts.sample(output);
+        let frame = sample.source;
+        if texture.as_ref().is_none_or(|(prev, _)| *prev != frame) {
+            let mut pixels = self.base.clone();
+            self.request.frame_colours(sample.position).effects.apply(
+                &mut pixels,
+                self.size[0],
+                self.size[1],
+                0,
+            );
+            if sample.transition() {
+                let mut first = self.base.clone();
+                self.request
+                    .frame_colours(crate::timeline::Position::START)
+                    .effects
+                    .apply(&mut first, self.size[0], self.size[1], 0);
+                video::blend(&mut pixels, &first, sample.blend);
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(self.size, &pixels);
+            if let Some((prev, tex)) = texture {
+                *prev = frame;
+                tex.set(image, TextureOptions::LINEAR);
+            } else {
+                *texture = Some((
+                    frame,
+                    ui.ctx()
+                        .load_texture("Effect timing", image, TextureOptions::LINEAR),
+                ));
+            }
+        }
+        if let Some((_, tex)) = texture {
+            ui.image(&*tex);
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
 struct Study {
+    cropped: bool,
     info: String,
     images: Vec<Image>,
     difference: Option<f64>,
     compare_processors: bool,
+    playback: Option<EffectPlayback>,
 }
 
 impl Study {
     fn endpoints(request: VideoRequest, control: &VideoControl) -> Result<Self, String> {
         let last = request.options.output_frames() - 1;
-        let mut start = Self::render(request.clone(), 0, false, control)?;
-        let mut end = Self::render(request, last, false, control)?;
-        start.info = "Loop boundary · final output colours, including any blend".into();
-        start.images[0].renderer.insert_str(0, "First · ");
-        end.images[0].renderer.insert_str(0, "Last · ");
-        start.images.append(&mut end.images);
-        Ok(start)
+        let mut study = Self::render(request.clone(), last.saturating_sub(1), false, control)?;
+        for frame in [last, 0, last.min(1)] {
+            study
+                .images
+                .append(&mut Self::render(request.clone(), frame, false, control)?.images);
+        }
+        let mut duplicates = Vec::new();
+        for (i, label) in ["ending", "join", "opening"].into_iter().enumerate() {
+            if study.images[i].frame.rgba == study.images[i + 1].frame.rgba {
+                duplicates.push(label);
+            }
+        }
+        for (image, label) in
+            study
+                .images
+                .iter_mut()
+                .zip(["Before last", "Last", "First", "After first"])
+        {
+            image.renderer.insert_str(0, &format!("{label} · "));
+        }
+        let a = &study.images[1].frame.rgba;
+        let b = &study.images[2].frame.rgba;
+        let changed = a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .filter(|(x, y)| x != y)
+            .count();
+        study.difference = Some(400. * changed as f64 / a.len() as f64);
+        study.info = if last == 0 {
+            "One-frame clip · every position shows the same frame".into()
+        } else if duplicates.is_empty() {
+            "Loop boundary · no adjacent duplicates".into()
+        } else {
+            format!(
+                "Loop boundary · identical frames at {}",
+                duplicates.join(", ")
+            )
+        };
+        study.playback = Some(EffectPlayback::new(request, control)?);
+        Ok(study)
     }
 
     fn render(
-        mut request: VideoRequest,
+        request: VideoRequest,
         frame: u32,
         compare: bool,
         control: &VideoControl,
     ) -> Result<Self, String> {
+        Self::render_region(request, frame, compare, false, control)
+    }
+
+    fn render_region(
+        mut request: VideoRequest,
+        frame: u32,
+        compare: bool,
+        crop: bool,
+        control: &VideoControl,
+    ) -> Result<Self, String> {
         video::validate_render(&request)?;
+        let (w, h) = (
+            request.options.width as usize,
+            request.options.height as usize,
+        );
+        let (width, height) = if crop {
+            (w.min(384), h.min(256))
+        } else {
+            (w, h)
+        };
         let timing = request.timing();
-        let source = request.options.repeats().source(timing, frame);
-        let pos = timing.position(source);
+        let sample = request.options.sample(frame);
+        let pos = sample.position;
         let colours = request.frame_colours(pos);
         let (_, formula) = request.geometry_at(pos);
         let mut info = format!(
@@ -262,12 +649,22 @@ impl Study {
             request.options.samples,
             colours.phase
         );
+        info.push_str(&format!(
+            " · {} · {}",
+            request.options.encoder.name(),
+            video::memory_estimate(&request.options)
+        ));
+        if crop {
+            info.push_str(&format!(
+                " · Centre crop {width} × {height} at 1:1 sampling"
+            ));
+        }
         if let Some(formula) = formula {
             for (name, value) in formula.evaluated_parameters() {
                 info.push_str(&format!("  ·  {name} = {value}"));
             }
         }
-        let weight = request.options.blend_weight(source);
+        let weight = sample.blend;
         if weight > 0.0 {
             info.push_str(&format!("  ·  {:.1}% first frame", weight * 100.));
         }
@@ -285,18 +682,24 @@ impl Study {
             }
             request.backend = backend;
             let start_time = Instant::now();
-            let (mut rgba, mut renderer) = request.pixels(pos, control)?;
-            if weight > 0. {
-                let (first, name) = request.pixels(crate::timeline::Position::START, control)?;
+            let pixels = |position| {
+                let mut output = Vec::with_capacity(width * height * 4);
+                let renderer = request.write_region(
+                    position,
+                    control,
+                    &mut output,
+                    crop.then_some([width, height]),
+                )?;
+                Ok::<_, String>((output, renderer))
+            };
+            let (mut rgba, mut renderer) = pixels(pos)?;
+            if sample.transition() {
+                let (first, name) = pixels(crate::timeline::Position::START)?;
                 video::blend(&mut rgba, &first, weight);
                 if renderer != name {
                     renderer = format!("Mixed · {renderer} + {name}");
                 }
             }
-            let (width, height) = (
-                request.options.width as usize,
-                request.options.height as usize,
-            );
             if let Some(cpu) = images.first() {
                 let cpu: &Image = cpu;
                 if renderer.starts_with("GPU") {
@@ -331,16 +734,18 @@ impl Study {
             });
         }
         Ok(Self {
+            cropped: (width, height) != (w, h),
             info,
             images,
             difference,
             compare_processors: compare,
+            playback: None,
         })
     }
 }
 
 #[derive(Default)]
-struct Loupe {
+pub(super) struct Loupe {
     texture: Option<TextureHandle>,
     region: [usize; 4],
 }
@@ -376,7 +781,7 @@ impl Loupe {
         egui::ColorImage::new([width, height], pixels)
     }
 
-    fn show(
+    pub(super) fn show(
         &mut self,
         ui: &egui::Ui,
         frame: &colour_worker::Frame,
@@ -385,7 +790,8 @@ impl Loupe {
         uv: egui::Rect,
     ) {
         let dpi = ui.ctx().pixels_per_point();
-        let side = (((rect.width().min(rect.height()) - 12.) * dpi * 0.55) as usize)
+        let bounds = ui.clip_rect().intersect(ui.max_rect());
+        let side = (((bounds.width().min(bounds.height()) - 12.) * dpi * 0.55) as usize)
             .min(360)
             .min(ui.ctx().input(|i| i.max_texture_side));
         if side == 0 {
@@ -423,13 +829,18 @@ impl Loupe {
             egui::StrokeKind::Outside,
         );
         let x = if sample.center().x > rect.center().x {
-            rect.left() + 5.
+            bounds.left() + 5.
         } else {
-            rect.right() - 5. - size.x
+            bounds.right() - 5. - size.x
         };
         let pos = egui::pos2(
             (x * dpi).round() / dpi,
-            ((rect.top() + 5.) * dpi).round() / dpi,
+            ((rect.top() + 5.)
+                .min(bounds.bottom() - size.y - 5.)
+                .max(bounds.top() + 5.)
+                * dpi)
+                .round()
+                / dpi,
         );
         let target = egui::Rect::from_min_size(pos, size);
         let painter = ui.painter();
@@ -477,6 +888,8 @@ pub(super) struct Inspector {
     loupes: Vec<Loupe>,
     show_loupe: bool,
     show_diff: bool,
+    clock: Option<Instant>,
+    motion: Option<(u32, TextureHandle)>,
     diff: Option<TextureHandle>,
     error: String,
     centre: egui::Pos2,
@@ -497,6 +910,14 @@ impl Drop for Inspector {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Inspection {
+    Single,
+    Compare,
+    Centre,
+    Endpoints,
+}
+
 impl Studio {
     pub(super) fn inspection_buttons(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -508,14 +929,24 @@ impl Studio {
                     self.start_inspection(ui.ctx(),compare);
                 }
             }
+            if ui.add_enabled(enabled,egui::Button::new("Compare centre crop"))
+                .on_hover_text("Compare CPU and GPU at export scale over the central 384 × 256 pixels. Only the intersecting rows are rendered.")
+                .clicked(){self.inspect_frames(ui.ctx(),Inspection::Centre);}
         });
     }
 
     fn start_inspection(&mut self, ctx: &egui::Context, compare: bool) {
-        self.inspect_frames(ctx, compare, false);
+        self.inspect_frames(
+            ctx,
+            if compare {
+                Inspection::Compare
+            } else {
+                Inspection::Single
+            },
+        );
     }
 
-    fn inspect_frames(&mut self, ctx: &egui::Context, compare: bool, endpoints: bool) {
+    fn inspect_frames(&mut self, ctx: &egui::Context, mode: Inspection) {
         if self.coordinate_dirty && !self.apply_coordinate_inputs() {
             self.video_status = "Apply valid coordinates before inspecting a frame.".into();
             return;
@@ -537,10 +968,12 @@ impl Studio {
         match std::thread::Builder::new()
             .name("frame-inspector".into())
             .spawn(move || {
-                let _ = tx.send(if endpoints {
-                    Study::endpoints(request, &worker)
-                } else {
-                    Study::render(request, frame, compare, &worker)
+                let _ = tx.send(match mode {
+                    Inspection::Endpoints => Study::endpoints(request, &worker),
+                    Inspection::Centre => Study::render_region(request, frame, true, true, &worker),
+                    _ => {
+                        Study::render(request, frame, matches!(mode, Inspection::Compare), &worker)
+                    }
                 });
                 context.request_repaint();
             }) {
@@ -607,12 +1040,16 @@ impl Studio {
                     return;
                 };
                 ui.label(&study.info);
+                let pair=usize::from(study.playback.is_some());
+                if let Some(playback)=&study.playback{
+                    playback.show(ui,&mut inspect.clock,&mut inspect.motion);
+                }
                 if let Some(delta) = study.difference {
-                    ui.label(format!("{delta:.3}% of output pixels differ in colour"));
+                    ui.label(format!("{delta:.3}% of inspected pixels differ in colour"));
                     ui.checkbox(&mut inspect.show_diff,"Highlight differences in pink").on_hover_text("Marks every differing pixel on both previews. The loupe and saved files keep the original colours.");
                     if inspect.show_diff && inspect.diff.is_none(){
                         let size=inspect.textures[0].resolution();
-                        let mask=difference_mask(&study.images[0].frame,&study.images[1].frame,size);
+                        let mask=difference_mask(&study.images[pair].frame,&study.images[pair+1].frame,size);
                         inspect.diff=Some(ctx.load_texture("CPU GPU differences",mask,TextureOptions::NEAREST));
                     }
                 } else if study.compare_processors {
@@ -653,7 +1090,7 @@ impl Studio {
                         if ui
                             .add_enabled(
                                 self.png_worker.is_none(),
-                                egui::Button::new("Save full PNG…"),
+                                egui::Button::new(if study.cropped {format!("Save crop PNG… · {} × {}",item.frame.size[0],item.frame.size[1])} else {"Save full PNG…".into()}),
                             )
                             .clicked()
                         {
@@ -671,8 +1108,11 @@ impl Studio {
                         // pointer positions using only the actual image rectangle.
                         let (rect,response)=ui.allocate_exact_size(size*factor,egui::Sense::click());
                         ui.painter().image(texture.id(),rect,uv,Color32::WHITE);
-                        if inspect.show_diff && let Some(mask)=&inspect.diff {
+                        if inspect.show_diff && (pair..=pair+1).contains(&areas.len()) && let Some(mask)=&inspect.diff {
                             ui.painter().image(mask.id(),rect,uv,Color32::WHITE);
+                        }
+                        if inspect.show_loupe && rect.height()<90. {
+                            ui.allocate_space(egui::vec2(1.,(item.frame.size[1].min(360) as f32/ui.ctx().pixels_per_point()+14.-rect.height()).max(0.)));
                         }
                         areas.push(rect);
                         let project=egui::emath::RectTransform::from_to(rect,uv);
@@ -725,6 +1165,44 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn centre_crop_matches_full_export_with_effects_and_blending() {
+        let mut s = Studio::with_context(&egui::Context::default());
+        s.video_options.width = 512;
+        s.video_options.height = 320;
+        s.video_options.blend_frames = 3;
+        s.colours.effects.enabled = true;
+        s.colours.effects.levels[5] = 0.7;
+        s.colours.effects.levels[2] = 0.6;
+        s.colours.camera.axes[0] = 43.;
+        s.backend = Backend::Cpu;
+        let q = s.video_request(None);
+        let frame = q.timing().last_frame() - 1;
+        let c = VideoControl::new();
+        let full = Study::render(q.clone(), frame, false, &c).unwrap();
+        let crop = Study::render_region(q, frame, true, true, &c).unwrap();
+        assert_eq!(crop.images.len(), 2);
+        assert_eq!(crop.images[0].frame.size, [384, 256]);
+        for (a, b) in full.images[0]
+            .frame
+            .rgba
+            .as_chunks::<{ 512 * 4 }>()
+            .0
+            .iter()
+            .skip(32)
+            .zip(
+                crop.images[0]
+                    .frame
+                    .rgba
+                    .as_chunks::<{ 384 * 4 }>()
+                    .0
+                    .iter(),
+            )
+        {
+            assert_eq!(&a[64 * 4..448 * 4], b);
+        }
+    }
+
     #[test]
     fn scaled_overlay_keeps_single_pixel_differences() {
         let frame = || colour_worker::Frame {
@@ -788,11 +1266,16 @@ mod tests {
         let mut request = sample();
         let control = VideoControl::new();
         let raw = Study::endpoints(request.clone(), &control).unwrap();
-        assert!(raw.images[0].frame.rgba != raw.images[1].frame.rgba);
+        assert_eq!(raw.images.len(), 4);
+        assert!(raw.difference.is_some_and(|p| p > 0.));
+        assert!(raw.playback.is_some());
+        assert!(raw.images[1].frame.rgba != raw.images[2].frame.rgba);
         request.options.blend_frames = 3;
         request.options.repeat_count = 3;
         let closed = Study::endpoints(request, &control).unwrap();
-        assert!(closed.images[0].frame.rgba == closed.images[1].frame.rgba);
+        assert_eq!(closed.difference, Some(0.));
+        assert!(closed.info.contains("join"));
+        assert!(closed.images[1].frame.rgba == closed.images[2].frame.rgba);
     }
     #[test]
     fn inspector_maps_reverse_frames_to_the_export_palette_and_keys() {
@@ -921,10 +1404,14 @@ mod tests {
                     "nested folder/".repeat(150)
                 )),
                 frames: 16,
+                poses: 1,
+                peak: (0., 0),
                 available: Some(1 << 30),
                 checkpoint_bytes: 0,
                 cache: "Off".into(),
+                repairable: false,
                 encoder: "H.264".into(),
+                fallback: None,
                 problem: None,
                 processors: vec!["CPU".into()],
             },
@@ -1036,3 +1523,12 @@ fn headless_inspector_uploads_the_finished_image_and_exposes_its_controls() {
         "{labels:?}"
     );
 }
+
+#[cfg(test)]
+mod test_inspector;
+
+#[cfg(test)]
+include!("output/audit_inspector.rs");
+
+#[cfg(test)]
+include!("output/audit_vreport.rs");

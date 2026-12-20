@@ -1,9 +1,11 @@
 use super::{ColourSettings, Rendered, fractal};
 use eframe::egui;
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 type BlendSource = Option<(Arc<Rendered>, f32, ColourSettings)>;
 struct Job {
+    cached: Option<Vec<u8>>,
     vision: super::library::Vision,
     fade: BlendSource,
     image: Arc<Rendered>,
@@ -34,7 +36,7 @@ impl Frame {
 
 pub(super) struct ColourWorker {
     send: mpsc::Sender<Job>,
-    receive: mpsc::Receiver<(Frame, egui::ColorImage)>,
+    receive: mpsc::Receiver<(Frame, egui::ColorImage, Duration, super::library::Vision)>,
     pub busy: bool,
 }
 
@@ -47,8 +49,11 @@ impl ColourWorker {
             .name("fractal-colour".into())
             .spawn(move || {
                 while let Ok(job) = jobs.recv() {
+                    let start = Instant::now();
                     let image = job.image;
-                    let mut rgba = fractal::colourise(&image, &job.colours);
+                    let mut rgba = job
+                        .cached
+                        .unwrap_or_else(|| fractal::colourise(&image, &job.colours));
                     let first_colours = job.fade.map(|(first, weight, colours)| {
                         let pixels = fractal::colourise(&first, &colours);
                         crate::video::blend(&mut rgba, &pixels, weight);
@@ -64,7 +69,10 @@ impl ColourWorker {
                         size: [image.width, image.height],
                         rgba,
                     };
-                    if results.send((frame, pixels)).is_err() {
+                    if results
+                        .send((frame, pixels, image.elapsed + start.elapsed(), job.vision))
+                        .is_err()
+                    {
                         break;
                     }
                     context.request_repaint();
@@ -86,10 +94,12 @@ impl ColourWorker {
         vision: super::library::Vision,
         time: Option<f64>,
         fade: BlendSource,
+        cached: Option<Vec<u8>>,
     ) {
         self.busy = self
             .send
             .send(Job {
+                cached,
                 vision,
                 fade,
                 image,
@@ -99,7 +109,7 @@ impl ColourWorker {
             .is_ok();
     }
 
-    pub fn poll(&mut self) -> Option<(Frame, egui::ColorImage)> {
+    pub fn poll(&mut self) -> Option<(Frame, egui::ColorImage, Duration, super::library::Vision)> {
         let result = self.receive.try_recv().ok()?;
         self.busy = false;
         Some(result)

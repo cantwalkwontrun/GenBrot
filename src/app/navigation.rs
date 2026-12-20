@@ -10,6 +10,9 @@ struct Zoom {
 pub(super) struct Navigation {
     zoom: Option<Zoom>,
     panning: bool,
+    hover: Option<egui::Pos2>,
+    pub coordinates: [Option<egui::Pos2>; 2],
+    pointer: Option<egui::Pos2>,
     last_view: Option<View>,
     // Track the camera through both asynchronous workers. An in-flight colour
     // job can finish after a newer geometry job has already completed.
@@ -17,6 +20,186 @@ pub(super) struct Navigation {
     pub rendered: Option<View>,
     pub colouring: Option<View>,
     pub displayed: Option<View>,
+}
+
+// egui reports zero drag_delta on release. Consume each position once,
+// including motion before crossing the drag threshold and the final event.
+pub(super) fn drag_step(response: &egui::Response, last: &mut Option<egui::Pos2>) -> Option<Vec2> {
+    let ctx = &response.ctx;
+    if cancelled(ctx) {
+        *last = None;
+        return None;
+    }
+    let mut total = None;
+    for event in ctx.input(|i| i.events.clone()) {
+        match event {
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => {
+                *last = owns(response, pos).then_some(pos);
+            }
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                ..
+            } => {
+                if let Some(from) = last.take() {
+                    *total.get_or_insert(Vec2::ZERO) += pos - from;
+                }
+            }
+            Event::PointerMoved(pos) if last.is_some() => {
+                if let Some(from) = last.replace(pos) {
+                    *total.get_or_insert(Vec2::ZERO) += pos - from;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        *last = None;
+    }
+    total
+}
+
+fn owns(r: &egui::Response, pos: egui::Pos2) -> bool {
+    r.enabled() && r.interact_rect.contains(pos) && r.ctx.layer_id_at(pos) == Some(r.layer_id)
+}
+
+pub(super) fn cancelled(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        !i.focused
+            || i.multi_touch().is_some()
+            || i.key_pressed(egui::Key::Escape)
+            || i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::WindowFocused(false)
+                        | Event::Touch {
+                            phase: TouchPhase::Cancel,
+                            ..
+                        }
+                )
+            })
+    })
+}
+
+pub(super) fn pressed_at(r: &egui::Response) -> Option<egui::Pos2> {
+    let pos = r.ctx.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })?;
+    owns(r, pos).then_some(pos)
+}
+
+// DragValue normally consumes frame deltas. Anchor the frame number to
+// the press instead, so a final move delivered with button-up is retained.
+pub(super) fn frame_drag(r: &egui::Response, initial: u32, value: &mut u32, max: u32) -> bool {
+    let id = r.id.with("frame-origin");
+    let ctx = &r.ctx;
+    if cancelled(ctx) {
+        ctx.data_mut(|d| d.remove::<(egui::Pos2, u32)>(id));
+        *value = initial;
+        return false;
+    }
+    if let Some(pos) = pressed_at(r) {
+        ctx.data_mut(|d| d.insert_temp(id, (pos, initial)));
+    }
+    let end = release_position(ctx);
+    let down = ctx.input(|i| i.pointer.primary_down());
+    let origin = ctx.data_mut(|d| {
+        let origin = d.get_temp::<(egui::Pos2, u32)>(id);
+        if end.is_some() || !down {
+            d.remove::<(egui::Pos2, u32)>(id);
+        }
+        origin
+    });
+    if let Some((start, n)) = origin
+        && let Some(pos) = end.or_else(|| ctx.pointer_interact_pos())
+    {
+        let delta = pos - start;
+        *value =
+            (n as i64 + ((delta.x - delta.y) * 0.25).round() as i64).clamp(1, max as i64) as u32;
+    }
+    *value != initial
+}
+
+pub(super) fn release_position(ctx: &egui::Context) -> Option<egui::Pos2> {
+    ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
+// A slider normally uses the last hover position, even when that event
+// followed button-up. Match egui's circular handle geometry on release.
+pub(super) fn rail(
+    ui: &mut egui::Ui,
+    previous: f64,
+    range: std::ops::RangeInclusive<f64>,
+    active: bool,
+) -> (egui::Response, f64) {
+    let mut value = previous;
+    let cancel = cancelled(ui.ctx());
+    if cancel {
+        ui.ctx().stop_dragging();
+    }
+    let r = ui.add(
+        egui::Slider::new(&mut value, range.clone())
+            .handle_shape(egui::style::HandleShape::Circle)
+            .clamping(egui::SliderClamping::Edits)
+            .show_value(false)
+            .smart_aim(false),
+    );
+    let mut captured = active;
+    let mut release = None;
+    for event in ui.input(|i| i.events.clone()) {
+        if let Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            ..
+        } = event
+        {
+            if pressed {
+                captured = owns(&r, pos);
+                release = None;
+            } else if captured {
+                release = Some(pos);
+                captured = false;
+            }
+        }
+    }
+    if !r.enabled()
+        || cancel
+        || (r.interact_pointer_pos().is_some()
+            && !active
+            && !ui.input(|i| i.pointer.primary_pressed()))
+    {
+        value = previous;
+    } else if let Some(end) = release {
+        let track = r.rect.x_range().shrink(r.rect.height() / 2.5);
+        let t = egui::remap_clamp(end.x, track, 0.0..=1.0);
+        value = egui::lerp(range, f64::from(t));
+    }
+    (r, value)
 }
 
 fn same_camera(a: &View, b: &View) -> bool {
@@ -52,25 +235,38 @@ impl Navigation {
             target - remaining * (-1000. * dt / f64::from(smoothing_ms)).exp()
         };
         let done = (target - next).abs() < 0.0001;
+        let old = view.zoom;
         view.zoom_at(
             if done { target } else { next },
             zoom.anchor[0],
             zoom.anchor[1],
         );
-        if done {
+        if done || view.zoom == old {
             self.zoom = None;
         }
-        remaining != 0.
+        view.zoom != old
     }
 }
 
 // Use only new events. Reading egui's decaying scroll delta would continuously
 // move the anchor as the pointer leaves the canvas or passes over a side panel.
-fn scroll_delta(input: &egui::InputState, line: f32) -> f64 {
-    input
-        .events
-        .iter()
-        .map(|event| match event {
+fn scroll_events(
+    response: &egui::Response,
+    hover: &mut Option<egui::Pos2>,
+) -> Vec<(egui::Pos2, f64)> {
+    let ctx = &response.ctx;
+    let line = ctx.options(|o| o.input_options.line_scroll_speed);
+    let mut out = Vec::new();
+    for event in &ctx.input(|i| i.events.clone()) {
+        let delta = match event {
+            Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => {
+                *hover = Some(*pos);
+                continue;
+            }
+            Event::PointerGone => {
+                *hover = None;
+                continue;
+            }
             Event::MouseWheel {
                 unit,
                 delta,
@@ -81,14 +277,21 @@ fn scroll_delta(input: &egui::InputState, line: f32) -> f64 {
                 let points = match unit {
                     MouseWheelUnit::Point => 1.,
                     MouseWheelUnit::Line => line,
-                    MouseWheelUnit::Page => input.viewport_rect().height(),
+                    MouseWheelUnit::Page => ctx.input(|i| i.viewport_rect().height()),
                 };
                 f64::from(points * delta.y) * 0.0025
             }
             Event::Zoom(factor) if *factor > 0. => f64::from(*factor).log10(),
             _ => 0.,
-        })
-        .sum()
+        };
+        if delta != 0.
+            && let Some(pos) = *hover
+            && owns(response, pos)
+        {
+            out.push((pos, delta));
+        }
+    }
+    out
 }
 
 // Draw the previous pixels in their current position until a new render lands.
@@ -96,10 +299,11 @@ fn scroll_delta(input: &egui::InputState, line: f32) -> f64 {
 fn project_frame(rect: Rect, source: &View, target: &View) -> Rect {
     let span = target.span();
     let scale = source.span() / span;
-    let shift = Vec2::new(
-        (source.re.sub(&target.re).to_f64() / span) as f32,
-        (target.im.sub(&source.im).to_f64() / span) as f32,
+    let [dx, dy] = source.lens.inverse(
+        source.re.sub(&target.re).to_f64() / span,
+        source.im.sub(&target.im).to_f64() / span,
     );
+    let shift = Vec2::new(dx as f32, -dy as f32);
     if !(0.001..=1e5).contains(&scale) || !shift.is_finite() {
         return rect;
     }
@@ -110,19 +314,36 @@ fn project_frame(rect: Rect, source: &View, target: &View) -> Rect {
 }
 
 impl Studio {
+    pub(super) fn tiles_match_view(&self) -> bool {
+        !self.timeline.preview
+            && self.navigation.requested.as_ref().is_some_and(|v| {
+                same_camera(v, &self.view) && v.lens == self.colours.camera.lens(None)
+            })
+    }
+
     pub(super) fn stop_navigation(&mut self) {
+        self.navigation.pointer = None;
         self.navigation.zoom = None;
         self.navigation.panning = false;
     }
 
     pub(super) fn zoom_from_centre(&mut self, step: f64) {
+        if self.path_overlay.open {
+            self.view
+                .zoom_at((self.view.zoom + step).clamp(0., self.zoom_limit()), 0., 0.);
+            self.reset_pan_sliders();
+            self.needs_render = true;
+            return;
+        }
         self.navigation
             .push(self.view.zoom, step, self.zoom_limit(), [0., 0.]);
     }
 
     pub(super) fn navigate_canvas(&mut self, response: &egui::Response, rect: Rect) {
         let ctx = &response.ctx;
+        let wheels = scroll_events(response, &mut self.navigation.hover);
         if self.timeline.preview
+            || !ctx.input(|i| i.focused)
             || !rect.is_positive()
             || self.was_minimized
             || self.prompt.is_some()
@@ -140,37 +361,41 @@ impl Studio {
             .as_ref()
             .is_some_and(|old| !same_camera(old, &self.view))
             || self.history.skip
-            || ctx.input(|i| i.pointer.any_pressed() || !i.focused)
+            || (self.navigation.pointer.is_none() && ctx.input(|i| i.pointer.any_pressed()))
         {
             self.stop_navigation();
             self.navigation.last_view = None;
         }
         self.navigation.panning = false;
         let touch = ctx.input(|i| i.multi_touch());
-        if response.dragged() && touch.is_none() {
+        if let Some(delta) = drag_step(response, &mut self.navigation.pointer) {
             self.navigation.zoom = None;
-            let delta = response.drag_delta();
+
             if delta != Vec2::ZERO {
-                let step = self.view.span() / f64::from(rect.height());
-                self.view
-                    .translate(-f64::from(delta.x) * step, f64::from(delta.y) * step);
-                self.navigation.panning = true;
+                let height = f64::from(rect.height());
+                self.navigation.panning =
+                    self.pan_by(-f64::from(delta.x) / height, f64::from(delta.y) / height);
             }
-        } else if response.hovered() || (touch.is_some() && response.contains_pointer()) {
-            let line = ctx.options(|o| o.input_options.line_scroll_speed);
-            let event = if let Some(touch) = touch {
-                Some((touch.center_pos, f64::from(touch.zoom_delta).log10()))
+        } else {
+            let events = if let Some(touch) = touch {
+                if response.contains_pointer() {
+                    vec![(touch.center_pos, f64::from(touch.zoom_delta).log10())]
+                } else {
+                    vec![]
+                }
             } else {
-                ctx.pointer_hover_pos()
-                    .map(|pos| (pos, ctx.input(|i| scroll_delta(i, line))))
+                wheels
             };
-            if let Some((pos, delta)) = event {
+            for (pos, delta) in events {
                 let offset = (pos - rect.center()) / rect.height();
                 self.navigation.push(
                     self.view.zoom,
                     delta * f64::from(self.appearance.wheel_percent) / 100.,
                     self.zoom_limit(),
-                    [f64::from(offset.x), -f64::from(offset.y)],
+                    self.colours
+                        .camera
+                        .lens(None)
+                        .map(f64::from(offset.x), -f64::from(offset.y)),
                 );
             }
         }
@@ -183,9 +408,11 @@ impl Studio {
         );
         if changed || self.navigation.panning {
             self.navigation.last_view = Some(self.view.clone());
-            self.reset_pan_sliders();
-            self.needs_render = true;
-            self.sync_coordinates_if_clean();
+            if changed {
+                self.reset_pan_sliders();
+                self.needs_render = true;
+                self.sync_coordinates_if_clean();
+            }
             ctx.request_repaint();
         }
     }
@@ -195,8 +422,26 @@ impl Studio {
             return;
         };
         let image_rect = match (&self.navigation.last_view, &self.navigation.displayed) {
-            (Some(_), Some(source)) if !same_camera(source, &self.view) => {
-                project_frame(rect, source, &self.view)
+            (Some(_), Some(source))
+                if !self.timeline.preview
+                    && (self.appearance.fast_motion || source.zoom == self.view.zoom)
+                    && !same_camera(source, &self.view)
+                    && source.lens == self.colours.camera.lens(None) =>
+            {
+                let target = project_frame(rect, source, &self.view);
+                let max_scale = if self.appearance.fast_motion {
+                    1.5
+                } else {
+                    1.0
+                };
+                if target.intersects(rect)
+                    && target.width() <= rect.width() * max_scale
+                    && target.width() >= rect.width() * 0.7
+                {
+                    target
+                } else {
+                    rect
+                }
             }
             _ => rect,
         };
@@ -248,7 +493,7 @@ mod tests {
         frame(&ctx, &mut studio, vec![wheel(1.)]);
         assert!(studio.view.zoom > 0. && studio.view.zoom < delta);
         assert!(studio.fast_preview);
-        assert!((421..=960).contains(&studio.render_size.0.max(studio.render_size.1)));
+        assert_eq!(studio.render_size, original_size);
         let initial = studio.view.clone();
         frame(
             &ctx,
@@ -306,10 +551,140 @@ mod tests {
         assert_eq!(studio.generation.load(Ordering::Relaxed), settled);
     }
 
+    fn button(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn preview_drag_tracks_both_rails_after_release_and_undo() {
+        let ctx = egui::Context::default();
+        let mut s = Studio::with_context(&ctx);
+        s.quality = 0.25;
+        s.colours.camera.axes[..3].copy_from_slice(&[64., -32., 1.8]);
+        let original = s.view.clone();
+        let a = egui::pos2(607., 330.);
+        let b = a + egui::vec2(38., 19.);
+        frame(&ctx, &mut s, vec![Event::PointerMoved(a)]);
+        frame(&ctx, &mut s, vec![button(a, true)]);
+        frame(&ctx, &mut s, vec![Event::PointerMoved(b)]);
+        let offsets = s.pan_offsets();
+        assert!(offsets[0] < 0. && offsets[1] > 0.);
+        assert!((offsets[0] + 2. * offsets[1]).abs() < 1e-12);
+        frame(&ctx, &mut s, vec![button(b, false)]);
+        frame(&ctx, &mut s, vec![]);
+        assert_eq!(s.pan_offsets(), offsets);
+        assert!(!s.preview_moving());
+        let moved = s.view.clone();
+        let q = s.video_request(None);
+        assert!(same_camera(&q.start, &moved));
+        assert_eq!(s.coordinate_re, Studio::coordinate_text(&moved.re));
+        s.restore_edit(true);
+        assert!(same_camera(&s.view, &original));
+        assert_eq!(s.pan_offsets(), [0.; 2]);
+        s.restore_edit(false);
+        assert!(same_camera(&s.view, &moved));
+        assert_eq!(s.pan_offsets(), offsets);
+    }
+
+    #[test]
+    fn pan_rails_keep_the_other_axis_and_reproject_under_lens_changes() {
+        let ctx = egui::Context::default();
+        let mut s = Studio::with_context(&ctx);
+        s.view.zoom = 186.;
+        s.colours.camera.axes[..3].copy_from_slice(&[73., -21., 1.3]);
+        let origin = s.view.clone();
+        s.video_start = Some(origin.clone());
+        s.pan_by(-0.37, 0.26);
+        let draw = |s: &mut Studio, events| {
+            let mut mid = egui::Pos2::ZERO;
+            crate::app::headless(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.spacing_mut().slider_width = 280.;
+                    let left = ui.cursor().left();
+                    s.pan_control(ui, true);
+                    mid = egui::pos2(left + 140., ui.min_rect().bottom() - 8.);
+                    s.pan_control(ui, false);
+                },
+            );
+            mid
+        };
+        let mid = draw(&mut s, vec![]);
+        let left = mid - egui::vec2(85., 0.);
+        draw(&mut s, vec![Event::PointerMoved(left), button(left, true)]);
+        draw(&mut s, vec![button(left, false)]);
+        draw(&mut s, vec![]);
+        let [x, y] = s.pan_offsets();
+        assert!(x < -0.5 && (y - 0.26).abs() < 1e-12);
+        assert!(s.pan_drag.is_none());
+        draw(&mut s, vec![Event::PointerMoved(mid), button(mid, true)]);
+        draw(&mut s, vec![button(mid, false)]);
+        let [x, y] = s.pan_offsets();
+        assert_eq!(x, 0.);
+        assert!((y - 0.26).abs() < 1e-12);
+        let panned = s.view.clone();
+        s.colours.camera.axes[..3].copy_from_slice(&[-10., 10., 2.]);
+        draw(&mut s, vec![]);
+        assert!(same_camera(&s.view, &panned));
+        let [x, y] = s.pan_offsets();
+        assert!(x.abs() > 0.1);
+        let [re, im] = s.colours.camera.lens(None).map(x, y);
+        assert!((re - panned.re.sub(&origin.re).to_f64() / origin.span()).abs() < 1e-12);
+        assert!((im - panned.im.sub(&origin.im).to_f64() / origin.span()).abs() < 1e-12);
+        assert!(same_camera(&s.video_request(None).start, &origin));
+        s.set_pan_offsets(0., 0.);
+        assert!(same_camera(&s.view, &origin));
+    }
+
+    #[test]
+    fn pan_limit_keeps_the_previous_valid_position() {
+        let mut s = Studio::with_context(&egui::Context::default());
+        s.view.re = crate::fixed::Fixed::parse("999999").unwrap();
+        s.pan_by(0.125, 0.25);
+        let before = s.view.clone();
+        s.set_pan_offsets(1., 0.25);
+        assert!(same_camera(&before, &s.view));
+    }
+
+    #[test]
+    fn long_pans_remain_editable_and_rebasing_does_not_move_the_view() {
+        let ctx = egui::Context::default();
+        let mut s = Studio::with_context(&ctx);
+        for _ in 0..12 {
+            s.pan_by(0.5, -0.25);
+        }
+        let moved = s.view.clone();
+        crate::app::headless(&ctx, Default::default(), |ui| {
+            s.pan_control(ui, true);
+            s.pan_control(ui, false);
+        });
+        assert!(same_camera(&s.view, &moved));
+        let [x, y] = s.pan_offsets();
+        assert!((x - 6.).abs() < 1e-12 && (y + 3.).abs() < 1e-12);
+        s.reset_pan_sliders();
+        assert!(same_camera(&s.view, &moved));
+        assert_eq!(s.pan_offsets(), [0.; 2]);
+        s.pan_by(0.25, 0.);
+        s.set_pan_offsets(0., 0.);
+        assert!(same_camera(&s.view, &moved));
+    }
+
     #[test]
     fn zoom_reprojection_holds_the_cursor_at_deep_precision() {
         let mut navigation = Navigation::default();
-        let source = crate::app::deep_preset();
+        let mut source = crate::app::deep_preset();
+        let mut camera = crate::cinema::Camera::default();
+        camera.axes[..3].copy_from_slice(&[72., -34., 1.3]);
+        source.lens = camera.lens(None);
         let mut target = source.clone();
         let rect = Rect::from_min_size(egui::pos2(45., 12.), egui::vec2(720., 480.));
         let offset = egui::vec2(0.21, 0.3);
@@ -318,7 +693,7 @@ mod tests {
             source.zoom,
             0.8,
             200.,
-            [f64::from(offset.x), -f64::from(offset.y)],
+            source.lens.map(f64::from(offset.x), -f64::from(offset.y)),
         );
         for _ in 0..64 {
             navigation.advance(&mut target, 1. / 120., 200., 36);

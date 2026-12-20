@@ -1,7 +1,33 @@
 use super::*;
 
+// MoveFileExW (used by tempfile) requires extended paths for long names.
+pub(crate) fn publication_path(path: &Path) -> Result<PathBuf, String> {
+    validate_name(path)?;
+    #[cfg(windows)]
+    {
+        let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+        if absolute.as_os_str().len() >= 240 {
+            let parent = absolute
+                .parent()
+                .ok_or("Missing output folder")?
+                .canonicalize()
+                .map_err(|e| e.to_string())?;
+            return Ok(parent.join(absolute.file_name().ok_or("Missing output filename")?));
+        }
+    }
+    Ok(path.to_owned())
+}
 pub(super) fn validate_name(path: &Path) -> Result<(), String> {
     if cfg!(windows) {
+        if std::path::absolute(path)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .encode_utf16()
+            .count()
+            > 32600
+        {
+            return Err("Output path too long for temporary or checkpoint files.".into());
+        }
         for component in path.components() {
             if let std::path::Component::Normal(part) = component {
                 let name = part.to_string_lossy();
@@ -39,7 +65,8 @@ pub(super) fn publish(
     output: PathBuf,
     control: &VideoControl,
 ) -> Result<PathBuf, String> {
-    match temp.persist_noclobber(&output) {
+    let dest = publication_path(&output).unwrap_or_else(|_| output.clone());
+    match temp.persist_noclobber(&dest) {
         Ok(()) => Ok(output),
         Err(mut e) => {
             e.path.disable_cleanup(true);
@@ -54,18 +81,71 @@ pub(super) fn publish(
     }
 }
 
+#[cfg(test)]
 pub fn save_recovered(source: &Path, path: &Path) -> Result<(), String> {
+    recover_copy(source, path, Some("ffmpeg"), &VideoControl::new())
+}
+pub fn recover_copy(
+    source: &Path,
+    path: &Path,
+    decoder: Option<&str>,
+    control: &VideoControl,
+) -> Result<(), String> {
     validate_output_name(path.to_str().ok_or("Invalid output path")?)?;
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err("Choose an unused filename.".into());
     }
     check_mp4_header(source)?;
+    let path = publication_path(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing folder")?)
         .map_err(|e| e.to_string())?;
     let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
     std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     check_mp4_header(tmp.path())?;
+    if let Some(ffmpeg) = decoder {
+        let mut cmd = Command::new(ffmpeg.trim());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-abort_on",
+                "empty_output",
+                "-i",
+            ])
+            .arg(tmp.path())
+            .args(["-map", "0:v:0", "-f", "null", "-"])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Cannot start FFmpeg to verify video. {e}"))?;
+        loop {
+            if control.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Verification cancelled.".into());
+            }
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                if !status.success() {
+                    return Err(
+                        "FFmpeg could not decode the complete video track. Original retained."
+                            .into(),
+                    );
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    if control.is_cancelled() {
+        return Err("Copy cancelled.".into());
+    }
     tmp.persist_noclobber(path).map_err(|e| e.to_string())?;
     Ok(())
 }

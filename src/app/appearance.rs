@@ -55,6 +55,20 @@ themes! {
 }
 
 impl Theme {
+    fn choice(self, ui: &mut egui::Ui, selected: bool) -> egui::Response {
+        let accent = self.accent();
+        let swatch = egui::Atom::paint(vec2(12., 12.), move |ui, args| {
+            let centre = args.rect.center();
+            ui.painter().circle_filled(centre, 5., accent);
+            if selected {
+                ui.painter().circle_filled(centre, 2., self.base());
+            }
+        });
+        let label = RichText::new(self.name()).color(accent);
+        let button = egui::Button::selectable(selected, (swatch, label, egui::Atom::grow()));
+        ui.add_sized([142., 29.], button)
+    }
+
     pub fn apply(self, ctx: &egui::Context) {
         let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
         let accent = self.accent();
@@ -149,6 +163,18 @@ pub(super) fn install_fonts(ctx: &egui::Context) {
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct Appearance {
+    #[serde(default)]
+    pub locks: u64,
+    #[serde(default)]
+    pub fast_motion: bool,
+    #[serde(default)]
+    pub adaptive: bool,
+    #[serde(default)]
+    pub auto_benchmark: bool,
+    #[serde(default = "default_target")]
+    pub target_fps: u32,
+    #[serde(default = "default_floor")]
+    pub floor: usize,
     pub theme: Theme,
     pub opacity: u8,
     pub left: bool,
@@ -161,6 +187,12 @@ pub(super) struct Appearance {
     #[serde(default = "smoothing_default")]
     pub smoothing_ms: u16,
 }
+fn default_target() -> u32 {
+    30
+}
+fn default_floor() -> usize {
+    640
+}
 fn wheel_default() -> u16 {
     100
 }
@@ -170,12 +202,22 @@ fn smoothing_default() -> u16 {
 
 impl Appearance {
     fn valid(&self) -> bool {
-        self.opacity <= 100 && (25..=300).contains(&self.wheel_percent) && self.smoothing_ms <= 100
+        (5..=60).contains(&self.target_fps)
+            && (128..=3840).contains(&self.floor)
+            && self.opacity <= 100
+            && (25..=300).contains(&self.wheel_percent)
+            && self.smoothing_ms <= 100
     }
 }
 impl Default for Appearance {
     fn default() -> Self {
         Self {
+            locks: 0,
+            fast_motion: false,
+            adaptive: false,
+            auto_benchmark: false,
+            target_fps: default_target(),
+            floor: default_floor(),
             theme: Theme::GoldenOrbit,
             opacity: 45,
             left: true,
@@ -369,9 +411,13 @@ impl Studio {
                         ui.spacing_mut().item_spacing.x = 5.;
                         ui.spacing_mut().button_padding.x = 6.;
                     }
-                    super::brand_icon(ui, 38.);
+                    let logo = super::dialogue::brand_image(ui, 38., wide)
+                        .interact(egui::Sense::click())
+                        .on_hover_text("About GenBrot");
+                    if logo.clicked() {
+                        self.about_open = true;
+                    }
                     if wide {
-                        ui.label(RichText::new("GenBrot").heading().size(25.).color(accent));
                         ui.add_space(12.);
                     }
                     let dirty = self.coordinate_dirty
@@ -407,6 +453,10 @@ impl Studio {
                             self.restore_edit(false);
                             ui.close();
                         }
+                        if ui.button("Randomise camera and effects").clicked() {
+                            self.randomise_both();
+                            ui.close();
+                        }
                         if ui
                             .add_enabled(
                                 !self.timeline.tracks.is_empty(),
@@ -427,13 +477,7 @@ impl Studio {
                             .spacing(vec2(6., 4.))
                             .show(ui, |ui| {
                                 for (i, &theme) in Theme::ALL.iter().enumerate() {
-                                    let label = RichText::new(format!("●  {}", theme.name()))
-                                        .color(theme.accent());
-                                    let button = egui::Button::selectable(
-                                        self.appearance.theme == theme,
-                                        label,
-                                    );
-                                    if ui.add_sized([142., 29.], button).clicked() {
+                                    if theme.choice(ui, self.appearance.theme == theme).clicked() {
                                         self.choose_theme(theme, ui.ctx());
                                     }
                                     if i % 2 == 1 {
@@ -602,13 +646,15 @@ impl Studio {
         let timing = self.video_timing();
         egui::Panel::bottom("animation_timeline")
             .resizable(true)
-            .min_size(206.)
-            .default_size(252.)
+            .min_size(240.)
+            .default_size(296.)
             .max_size(390.)
             .frame(self.appearance.panel())
             .show(ui, |ui| {
                 self.timeline.history_buttons = (self.history.can_undo(), self.history.can_redo());
-                let changed = self.timeline.show(ui, timing, self.formula.parameters());
+                let changed =
+                    self.timeline
+                        .show(ui, timing, self.formula.parameters(), &self.colours);
                 if let Some(undo) = self.timeline.restore.take() {
                     self.restore_edit(undo);
                 }
@@ -671,6 +717,9 @@ impl Studio {
                 if let Some(frame) = &self.displayed {
                     ui.small(format!("{} × {}", frame.size[0], frame.size[1]))
                         .on_hover_text(&self.preview_info);
+                }
+                if ui.available_width()>315. {
+                    ui.small(format!("{:.0} ms · {:.0} MiB",self.performance.latency_ms,crate::fractal::sample_usage() as f64/1048576.)).on_hover_text("Last complete preview through colouring, and live sample memory across all jobs. Excludes textures, FFmpeg and other app memory.");
                 }
                 let status = if self.formula.can_render() {
                     self.status.as_str()
@@ -752,6 +801,12 @@ fn preferences_persist_and_invalid_preferences_preserve_the_last_good_file() {
         tabbed: Some(true),
         wheel_percent: 175,
         smoothing_ms: 18,
+        locks: 0x123456789,
+        fast_motion: true,
+        adaptive: true,
+        auto_benchmark: true,
+        target_fps: 24,
+        floor: 960,
     };
     prefs.save_to(&path).unwrap();
     assert!(Appearance::load_from(&path) == prefs);
@@ -863,8 +918,112 @@ mod tests {
             assert_eq!(app.appearance.right, width >= 1110.);
         }
     }
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
     #[test]
-    fn theme_menu_fits_and_palette_selection_updates_the_preview() {
+    fn silk_header_opens_about_at_both_layout_sizes() {
+        for width in [850., 1400.] {
+            let ctx = egui::Context::default();
+            let mut studio = Studio::with_context(&ctx);
+            let mut draw = |events| {
+                crate::app::headless(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(width, 640.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        studio.toolbar(ui);
+                        if studio.about_open {
+                            studio.show_about(&ctx);
+                        }
+                    },
+                )
+            };
+            draw(vec![]);
+            draw(click(egui::pos2(35., 32.)));
+            let output = draw(vec![]);
+            assert!(output.shapes.iter().any(|item|matches!(&item.shape,egui::Shape::Text(t) if t.galley.job.text.contains("02A Silk"))));
+            draw(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            assert!(!studio.about_open);
+        }
+    }
+
+    #[test]
+    fn project_menu_opens_the_latest_release_only_on_click() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_context(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(850., 600.));
+        let mut draw = |events| {
+            crate::app::headless(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| studio.toolbar(ui),
+            )
+        };
+        let centre = |frame: &egui::FullOutput, label: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => {
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        assert!(screen.contains_rect(rect));
+                        Some(rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {label}"))
+        };
+        let _ = draw(vec![]);
+        let project = centre(&draw(vec![]), "Project");
+        let _ = draw(click(project));
+        let _ = draw(vec![]);
+        let menu = draw(vec![]);
+        centre(&menu, concat!("GenBrot v", env!("CARGO_PKG_VERSION")));
+        let updates = centre(&menu, "View updates on GitHub…");
+        let urls = |frame: egui::FullOutput| {
+            frame
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|command| match command {
+                    egui::OutputCommand::OpenUrl(link) => Some(link.url),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(urls(menu).is_empty());
+        assert_eq!(
+            urls(draw(click(updates))),
+            ["https://github.com/cantwalkwontrun/GenBrot/releases/latest"]
+        );
+    }
+
+    #[test]
+    fn theme_columns_align_and_palette_selection_updates_the_preview() {
         let ctx = egui::Context::default();
         let mut studio = Studio::with_context(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(850., 600.));
@@ -885,44 +1044,48 @@ mod tests {
                 },
             );
             let mut labels = std::collections::HashMap::new();
+            let mut dots = Vec::new();
             for item in frames.shapes {
+                if let egui::Shape::Circle(dot) = &item.shape
+                    && dot.radius == 5.0
+                {
+                    dots.push(dot.center);
+                }
                 if let egui::Shape::Text(text) = item.shape {
                     let bounds = text.galley.rect.translate(text.pos.to_vec2());
                     if screen.contains_rect(bounds) && item.clip_rect.intersects(bounds) {
-                        labels.insert(text.galley.job.text.clone(), bounds.center());
+                        labels.insert(text.galley.job.text.clone(), bounds);
                     }
                 }
             }
-            labels
-        };
-        let click = |pos| {
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+            (labels, dots)
         };
         draw(vec![]);
-        let labels = draw(vec![]);
-        draw(click(labels["Themes"]));
+        let (labels, _) = draw(vec![]);
+        draw(click(labels["Themes"].center()));
         draw(vec![]);
-        let labels = draw(vec![]);
-        for theme in Theme::ALL {
+        let (labels, dots) = draw(vec![]);
+        let columns = [labels["Golden Orbit"].left(), labels["Tidal Bloom"].left()];
+        assert!(columns[1] - columns[0] > 140.);
+        for (i, theme) in Theme::ALL.iter().enumerate() {
+            let bounds = labels[theme.name()];
+            let left = columns[i % 2];
+            assert!((bounds.left() - left).abs() < 1., "{}", theme.name());
             assert!(
-                labels.keys().any(|name| name.ends_with(theme.name())),
-                "{} {labels:?}",
+                dots.iter().any(|dot| {
+                    (dot.y - bounds.center().y).abs() < 1. && (6.0..22.0).contains(&(left - dot.x))
+                }),
+                "Missing swatch for {}",
                 theme.name()
             );
         }
         assert!(labels.contains_key("Tabbed sidebar"));
-        draw(click(labels["Themes"]));
-        let labels = draw(vec![]);
-        draw(click(labels["Ember"]));
+        draw(click(labels["Themes"].center()));
+        let (labels, _) = draw(vec![]);
+        draw(click(labels["Ember"].center()));
         draw(vec![]);
-        let labels = draw(vec![]);
-        draw(click(labels["Ocean"]));
+        let (labels, _) = draw(vec![]);
+        draw(click(labels["Ocean"].center()));
         assert_eq!(studio.colours.palette, Palette::Ocean);
         assert!(studio.needs_colour);
     }

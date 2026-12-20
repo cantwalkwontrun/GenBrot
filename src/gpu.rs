@@ -24,6 +24,7 @@ fn next_value(c: vec2<f32>, z: vec2<f32>, previous: vec2<f32>, iteration: u32) -
 struct Config {
     shape: [u32; 4],
     space: [f32; 4],
+    lens: [f32; 4],
     chunk: [u32; 4],
     parameters: crate::formula::Uniforms,
 }
@@ -141,6 +142,13 @@ pub fn render_rows(
 
 // Exercise one workgroup at the actual output scale. The samples are discarded.
 pub fn probe(request: &RenderRequest, current: &AtomicU64) -> String {
+    if request
+        .formula
+        .as_ref()
+        .is_some_and(|f| f.spatially_constant())
+    {
+        return "CPU · uniform formula · double precision".into();
+    }
     match dispatch(request, current, true, true, 0..1) {
         Ok(Some(tile)) => tile.renderer,
         Ok(None) => "Cancelled".into(),
@@ -155,7 +163,12 @@ pub const MAX_ITERATIONS: u32 = 8192;
 pub fn zoom_limit(view: &crate::fractal::View, width: usize, height: usize, samples: usize) -> f64 {
     let largest = view.re.to_f64().abs().max(view.im.to_f64().abs()).max(1.);
     let margin = 2.0 * f64::from(f32::EPSILON) * samples.max(1) as f64;
-    let span = crate::fractal::BASE_SPAN * (1. - margin * width.max(1) as f64);
+    let [a, b, c, d] = view.lens.0;
+    let extent = (a.abs().max(c.abs()) * width.max(1) as f64
+        + b.abs().max(d.abs()) * height.max(1) as f64)
+        * 0.5;
+    let span = crate::fractal::BASE_SPAN
+        * (view.lens.spacing() - margin * extent.max(width.max(1) as f64));
     (span.max(0.) / (margin * height.max(1) as f64 * largest)).log10()
 }
 
@@ -185,6 +198,16 @@ fn dispatch(
         return Err("iteration limit exceeds the GPU range".into());
     }
     let (program, parameters, radius, ops) = match &request.formula {
+        Some(formula)
+            if formula.loses_offset_at(
+                &request.view,
+                request.sample_spacing(),
+                f64::from(f32::EPSILON),
+                request.max_iterations,
+            ) =>
+        {
+            return Err("intermediate formula offset needs double precision".into());
+        }
         Some(formula) => formula.gpu_program()?,
         None => (NATIVE_SHADER, [[0.0; 4]; 64], 256.0, 1),
     };
@@ -201,18 +224,23 @@ fn dispatch(
     let total = if probe { total.min(WORKGROUP) } else { total };
     // Bound kernel work so cancellation can be checked between readbacks.
     let weight = 1 + ops as u32 / 6;
-    let capacity = (24_000_000 / request.max_iterations.max(1) / weight)
-        .clamp(512, 262_144)
+    let initial = (24_000_000 / request.max_iterations.max(1) / weight).clamp(512, 262_144);
+    // Bound worst-case work separately for arbitrary shader programs.
+    let capacity = (initial * if request.formula.is_some() { 2 } else { 8 })
+        .min(262_144)
         .min(total);
+    let mut batch = initial.min(capacity);
     let bytes = u64::from(capacity) * 4;
     let output = gpu.buffer(
         bytes,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
-    let readback = gpu.buffer(
-        bytes,
-        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-    );
+    let readbacks: [_; 2] = std::array::from_fn(|_| {
+        gpu.buffer(
+            bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )
+    });
     let uniform = gpu.buffer(
         std::mem::size_of::<Config>() as u64,
         wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -239,38 +267,57 @@ fn dispatch(
             request.max_iterations,
         ],
         space: [centre[0] as f32, centre[1] as f32, span as f32, radius],
+        lens: request.view.lens.0.map(|v| v as f32),
         chunk: [0; 4],
         parameters,
     };
     let mut values = Vec::with_capacity(total as usize);
-    for first in (0..total).step_by(capacity as usize) {
-        if cancelled() {
-            return Ok(None);
+    // Queue ordering guarantees uniform write -> dispatch -> staging copy.
+    // Map one staging buffer while the next dispatch is running. Keep at
+    // most two outstanding batches, including when a generation is cancelled.
+    let mut pending = VecDeque::new();
+    let mut first = 0;
+    let mut slot = 0;
+    while first < total || !pending.is_empty() {
+        if first < total {
+            let issued = Instant::now();
+            let readback = &readbacks[slot];
+            if cancelled() {
+                return Ok(None);
+            }
+            let count = (total - first).min(batch);
+            config.chunk = [
+                first,
+                count,
+                rows.start as u32,
+                (request.x_scale() as f32).to_bits(),
+            ];
+            gpu.queue
+                .write_buffer(&uniform, 0, bytemuck::bytes_of(&config));
+            let mut commands = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = commands.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bindings, &[]);
+                pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
+            }
+            let used = u64::from(count) * 4;
+            commands.copy_buffer_to_buffer(&output, 0, readback, 0, used);
+            let submitted = gpu.queue.submit([commands.finish()]);
+            let slice = readback.slice(..used);
+            let (send, receive) = mpsc::sync_channel(1);
+            slice.map_async(wgpu::MapMode::Read, move |status| {
+                let _ = send.send(status);
+            });
+            pending.push_back((slot, used, submitted, receive, issued, count));
+            first += count;
+            slot = 1 - slot;
+            if pending.len() < 2 && first < total {
+                continue;
+            }
         }
-        let count = (total - first).min(capacity);
-        config.chunk = [
-            first,
-            count,
-            rows.start as u32,
-            (request.x_scale() as f32).to_bits(),
-        ];
-        gpu.queue
-            .write_buffer(&uniform, 0, bytemuck::bytes_of(&config));
-        let mut commands = gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = commands.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
-        }
-        let used = u64::from(count) * 4;
-        commands.copy_buffer_to_buffer(&output, 0, &readback, 0, used);
-        let submitted = gpu.queue.submit([commands.finish()]);
-        let slice = readback.slice(..used);
-        let (send, receive) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |status| {
-            let _ = send.send(status);
-        });
+        let (index, used, submitted, receive, issued, count) = pending.pop_front().unwrap();
+        let readback = &readbacks[index];
         gpu.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submitted),
@@ -281,12 +328,22 @@ fn dispatch(
             .recv_timeout(Duration::from_secs(1))
             .map_err(|_| "GPU readback callback timed out".to_owned())?
             .map_err(|e| format!("GPU readback failed: {e}"))?;
-        let mapped = slice
+        let mapped = readback
+            .slice(..used)
             .get_mapped_range()
             .map_err(|e| format!("GPU mapping failed: {e}"))?;
         values.extend_from_slice(bytemuck::cast_slice(&mapped));
         drop(mapped);
         readback.unmap();
+        if cancelled() {
+            return Ok(None);
+        }
+        let latency = issued.elapsed();
+        if latency > Duration::from_millis(18) {
+            batch = (batch / 2).max(256).min(capacity);
+        } else if latency < Duration::from_millis(6) && count == batch {
+            batch = (batch * 2).min(capacity);
+        }
     }
     if cancelled() {
         return Ok(None);
@@ -319,5 +376,40 @@ fn zoom_warning_matches_float_spacing_at_each_sample_size() {
                 assert_eq!(spacing < largest * f64::from(f32::EPSILON) * 2., step > 0.);
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires compute hardware"]
+fn pipelined_batches_match_independent_rows() {
+    let current = AtomicU64::new(1);
+    let mut custom = crate::formula::JULIA.settings();
+    let program = custom.compile().unwrap();
+    for formula in [None, Some(custom.snapshot(&program))] {
+        let request = RenderRequest {
+            generation: 1,
+            width: 797,
+            height: 401,
+            samples: 1,
+            max_iterations: 601,
+            view: Default::default(),
+            camera_aspect: None,
+            formula,
+        };
+        let full = render(&request, &current, false).unwrap().unwrap();
+        for range in [0..13, 197..211, 392..401] {
+            let tile = render_rows(&request, &current, false, range.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                &full.values[range.start * request.width..range.end * request.width],
+                tile.values.as_slice()
+            );
+        }
+        assert!(
+            render(&request, &AtomicU64::new(2), false)
+                .unwrap()
+                .is_none()
+        );
     }
 }
