@@ -1,6 +1,9 @@
 #[cfg(test)]
 use super::Palette;
-use super::{Studio, TEXT_DIM};
+use super::{
+    Studio, TEXT_DIM,
+    menu::{self, Mark},
+};
 use eframe::egui::{self, Color32, RichText, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
@@ -408,8 +411,8 @@ impl Studio {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if !wide {
-                        ui.spacing_mut().item_spacing.x = 5.;
-                        ui.spacing_mut().button_padding.x = 6.;
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        ui.spacing_mut().button_padding.x = 4.;
                     }
                     let logo = super::dialogue::brand_image(ui, 38., wide)
                         .interact(egui::Sense::click())
@@ -422,21 +425,26 @@ impl Studio {
                     }
                     let dirty = self.coordinate_dirty
                         || self.project_files.is_dirty(&self.project_snapshot());
-                    ui.menu_button(if dirty { "Project *" } else { "Project" }, |ui| {
-                        if dirty {
-                            ui.small("Unsaved changes");
-                        }
-                        ui.set_min_width(230.);
-                        self.project_controls(ui);
-                    });
-                    if ui.button("Save").clicked() {
+                    menu::popup(
+                        ui,
+                        Mark::Folder,
+                        if dirty { "Project *" } else { "Project" },
+                        342.,
+                        |ui| {
+                            if dirty {
+                                ui.small("Unsaved changes");
+                            }
+                            self.project_controls(ui);
+                        },
+                    );
+                    if Mark::Save.action(ui, "Save").clicked() {
                         self.save_project(false);
                     }
-                    ui.menu_button("Edit", |ui| {
+                    menu::popup(ui, Mark::Edit, "Edit", 295., |ui| {
                         if ui
                             .add_enabled(
                                 self.history.can_undo(),
-                                egui::Button::new("Undo    Ctrl+Z"),
+                                Mark::Undo.row("Undo").shortcut_text("Ctrl+Z"),
                             )
                             .clicked()
                         {
@@ -446,21 +454,25 @@ impl Studio {
                         if ui
                             .add_enabled(
                                 self.history.can_redo(),
-                                egui::Button::new("Redo    Ctrl+Y"),
+                                Mark::Redo.row("Redo").shortcut_text("Ctrl+Y"),
                             )
                             .clicked()
                         {
                             self.restore_edit(false);
                             ui.close();
                         }
-                        if ui.button("Randomise camera and effects").clicked() {
+                        ui.separator();
+                        if ui
+                            .add(Mark::Shuffle.row("Randomise camera and effects"))
+                            .clicked()
+                        {
                             self.randomise_both();
                             ui.close();
                         }
                         if ui
                             .add_enabled(
                                 !self.timeline.tracks.is_empty(),
-                                egui::Button::new("Remap keyframes…"),
+                                Mark::Keys.row("Remap keyframes…"),
                             )
                             .clicked()
                         {
@@ -468,10 +480,10 @@ impl Studio {
                             ui.close();
                         }
                     });
-                    ui.menu_button("Inspect", |ui| {
+                    menu::popup(ui, Mark::Inspect, "Inspect", 270., |ui| {
                         self.inspection_buttons(ui);
                     });
-                    ui.menu_button("Themes", |ui| {
+                    menu::popup(ui, Mark::Themes, "Themes", 334., |ui| {
                         egui::Grid::new("theme_choices")
                             .num_columns(2)
                             .spacing(vec2(6., 4.))
@@ -508,11 +520,12 @@ impl Studio {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
-                                egui::Button::new(
+                                egui::Button::new((
+                                    Mark::Video.icon(),
                                     RichText::new("Export video")
                                         .strong()
                                         .color(Color32::from_rgb(9, 20, 28)),
-                                )
+                                ))
                                 .fill(accent)
                                 .min_size(vec2(106., 32.)),
                             )
@@ -522,7 +535,13 @@ impl Studio {
                         }
                         self.png_controls(ui);
                         if ui
-                            .selectable_label(self.timeline.open, "Timeline")
+                            .add(
+                                egui::Button::selectable(
+                                    self.timeline.open,
+                                    (Mark::Timeline.icon(), "Timeline"),
+                                )
+                                .min_size(vec2(0., 32.)),
+                            )
                             .clicked()
                         {
                             if self.timeline.open {

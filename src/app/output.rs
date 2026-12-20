@@ -920,19 +920,32 @@ enum Inspection {
 
 impl Studio {
     pub(super) fn inspection_buttons(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let enabled=self.formula.can_render() && self.inspect.pending.is_none() && self.active_video.is_none();
-            for (label,compare) in [("Full-resolution frame",false), ("Compare CPU / GPU",true)] {
-                if ui.add_enabled(enabled, egui::Button::new(label))
-                    .on_hover_text("Render the playhead at export quality. Click an image to centre both views.")
-                    .clicked() {
-                    self.start_inspection(ui.ctx(),compare);
+        let enabled = self.formula.can_render()
+            && self.inspect.pending.is_none()
+            && self.active_video.is_none();
+        for (label, compare, icon) in [
+            ("Full-resolution frame", false, Mark::Image),
+            ("Compare CPU / GPU", true, Mark::Compare),
+        ] {
+            if ui
+                .add_enabled(enabled, icon.row(label))
+                .on_hover_text(
+                    "Render the playhead at export quality. Click an image to centre both views.",
+                )
+                .clicked()
+            {
+                if egui::containers::menu::is_in_menu(ui) {
+                    ui.close();
                 }
+                self.start_inspection(ui.ctx(), compare);
             }
-            if ui.add_enabled(enabled,egui::Button::new("Compare centre crop"))
-                .on_hover_text("Compare CPU and GPU at export scale over the central 384 × 256 pixels. Only the intersecting rows are rendered.")
-                .clicked(){self.inspect_frames(ui.ctx(),Inspection::Centre);}
-        });
+        }
+        if ui.add_enabled(enabled,Mark::Crop.row("Compare centre crop"))
+            .on_hover_text("Compare CPU and GPU at export scale over the central 384 × 256 pixels. Only the intersecting rows are rendered.")
+            .clicked(){
+                if egui::containers::menu::is_in_menu(ui){ui.close();}
+                self.inspect_frames(ui.ctx(),Inspection::Centre);
+            }
     }
 
     fn start_inspection(&mut self, ctx: &egui::Context, compare: bool) {

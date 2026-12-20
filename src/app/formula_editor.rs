@@ -137,13 +137,13 @@ impl FormulaEditor {
                 changes.reset_view = true;
                 changes.render = true;
             }
-            ui.menu_button("Math help", |ui| {
+            super::menu::popup(ui,super::Mark::Help,"Math help",350.,|ui| {
                 ui.set_max_width(330.0);
                 ui.label("Think of each pixel as a point on a map. Its horizontal coordinate is the real part and its vertical coordinate is the imaginary part. The formula calls that point c.");
                 ui.label("Initial z puts a moving point somewhere on that map. Next z tells it where to go. The app repeats that rule and counts how many steps it takes to cross the escape radius.");
                 ui.label("Quick and slow escapes get different colours. Pixels that stay inside the radius for all the chosen iterations use the interior colour.");
                 ui.label("Mandelbrot starts at zero and uses a different c at each pixel. Julia starts at the pixel and uses the same added number everywhere.");
-            }).response.on_hover_text("Learn what c, z and the escape radius mean.");
+            }).on_hover_text("Learn what c, z and the escape radius mean.");
         });
 
         let mut generated = None;

@@ -12,6 +12,8 @@ mod formula_generator;
 mod gallery;
 mod icons;
 mod library;
+mod menu;
+use menu::Mark;
 mod motion;
 mod navigation;
 mod output;
@@ -1602,7 +1604,7 @@ impl Studio {
     }
 
     fn project_controls(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Open project…").clicked()
+        if ui.add(Mark::Folder.row("Open project…")).clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("GenBrot project", &["mandelbrot"])
                 .pick_file()
@@ -1610,10 +1612,12 @@ impl Studio {
             ui.close();
             self.open_project(path, false);
         }
-        if ui.button("Save As…").clicked() {
+        if ui.add(Mark::Save.row("Save As…")).clicked() {
+            ui.close();
             self.save_project(true);
         }
-        if ui.button("Recover autosave…").clicked()
+        ui.separator();
+        if ui.add(Mark::Restore.row("Recover autosave…")).clicked()
             && let Some(root) = crate::project::recovery_path()
         {
             ui.close();
@@ -1623,7 +1627,7 @@ impl Studio {
                 ui.ctx(),
             ));
         }
-        if ui.button("Browse recovery files…").clicked()
+        if ui.add(Mark::Folder.row("Browse recovery files…")).clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("Autosaves", &["mandelbrot"])
                 .pick_file()
@@ -1633,14 +1637,18 @@ impl Studio {
         }
         if let Some(path) = crate::project::recovery_path()
             && path.is_file()
-            && ui.button("Recover previous version’s autosave").clicked()
+            && ui
+                .add(Mark::History.row("Recover previous version’s autosave"))
+                .clicked()
         {
             ui.close();
             self.open_project(path, true);
         }
-        egui::CollapsingHeader::new("My saved presets").show(ui, |ui| self.preset_controls(ui));
         ui.separator();
-        if ui.button("About GenBrot…").clicked() {
+        egui::CollapsingHeader::new((Mark::Keys.icon(), "My saved presets"))
+            .show(ui, |ui| self.preset_controls(ui));
+        ui.separator();
+        if ui.add(Mark::Info.row("About GenBrot…")).clicked() {
             self.about_open = true;
             ui.close();
         }
@@ -1650,7 +1658,7 @@ impl Studio {
             crate::project::VERSION
         ));
         if ui
-            .button("View updates on GitHub…")
+            .add(Mark::Update.row("View updates on GitHub…"))
             .on_hover_text("Open the latest release and downloads in your browser.")
             .clicked()
         {

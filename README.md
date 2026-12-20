@@ -2,9 +2,15 @@
 
 An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](https://github.com/Divetoxx/Mandelbrot/releases/tag/v6.1.0). It calculates the image as you navigate. Dark pixels have reached the iteration limit without escaping. Membership of the set can still be uncertain.
 
-## GenBrot 0.6.0 Preview 7
+## GenBrot 0.6.0 Preview 8
 
-[Download Preview 7 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.7) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest). The in-app update link opens the stable release.
+[Download Preview 8 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.8) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest). The in-app update link opens the stable release.
+
+### Preview 8 changes
+
+- The toolbar pairs text with line icons. Project, Edit, Inspect, Themes, PNG and Math help use rounded menus with grouped commands and hover highlights.
+- Menus open on the side with more room. They leave a 12-point gap inside the window and the active monitor’s Windows work area. When Windows reports the full monitor as usable, GenBrot reserves extra space for an auto-hidden taskbar.
+- Scroll inside a long menu to reach the last command. Press Escape or click outside to dismiss it.
 
 ### Preview 7 changes
 

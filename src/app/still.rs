@@ -236,7 +236,7 @@ impl Studio {
             }
             return;
         }
-        ui.menu_button("PNG", |ui| {
+        super::menu::popup(ui, Mark::Image, "PNG", 338., |ui| {
             ui.set_min_width(265.);
             let Some(frame) = self.png_frame().cloned() else {
                 ui.label(if self.png_worker.is_some() {
@@ -248,7 +248,7 @@ impl Studio {
             };
             let [w, h] = frame.size;
             let quick = ui
-                .button(format!("Save displayed image · {w} × {h}"))
+                .add(Mark::Save.row(format!("Save displayed image · {w} × {h}")))
                 .clicked();
             ui.separator();
             ui.strong("High-resolution PNG");
@@ -342,7 +342,7 @@ impl Studio {
             }
             ui.small("Saves to Pictures / GenBrot.");
             let high = ui
-                .button(format!("Render and save · {width} × {height}"))
+                .add(Mark::Download.row(format!("Render and save · {width} × {height}")))
                 .clicked();
             if !(quick || high) {
                 return;

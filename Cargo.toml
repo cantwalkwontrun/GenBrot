@@ -1,6 +1,6 @@
 [package]
 name = "genbrot"
-version = "0.6.0-preview.7"
+version = "0.6.0-preview.8"
 edition = "2024"
 license = "MIT"
 description = "An interactive, high-precision Mandelbrot explorer"
@@ -23,7 +23,7 @@ tempfile = "3.24"
 wgpu = { version = "30.0.2", default-features = false, features = ["wgsl", "dx12", "vulkan", "metal"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
