@@ -232,25 +232,10 @@ fn popup(hwnd: HWND) {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut work);
-        let bar = WindowFromPoint(pt);
-        let dpi = GetDpiForWindow(bar).max(96);
-        // For a revealed auto-hidden taskbar Windows can report the whole
-        // screen as the work area. Keep the popup beyond the icon bounds.
-        if icon.right > icon.left && icon.bottom > icon.top {
-            let r = work.rcMonitor;
-            let near = (68 * dpi as i32) / 96;
-            if icon.bottom >= r.bottom - near {
-                work.rcWork.bottom = work.rcWork.bottom.min(icon.top);
-            } else if icon.top <= r.top + near {
-                work.rcWork.top = work.rcWork.top.max(icon.bottom);
-            }
-            if icon.right >= r.right - near {
-                work.rcWork.right = work.rcWork.right.min(icon.left);
-            } else if icon.left <= r.left + near {
-                work.rcWork.left = work.rcWork.left.max(icon.right);
-            }
-        }
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut work);
+        let dpi = GetDpiForWindow(WindowFromPoint(pt)).max(96);
+        let taskbar = taskbar_rect(monitor);
         MENU_DPI.set(dpi);
         let mut contrast = HIGHCONTRASTW {
             cbSize: size_of::<HIGHCONTRASTW>() as u32,
@@ -288,7 +273,7 @@ fn popup(hwnd: HWND) {
             };
             InsertMenuItemW(menu, u32::MAX, 1, &item);
         }
-        let (pt, flags) = position(pt, work.rcWork, px(12));
+        let (pt, flags) = tray_position(pt, &work, taskbar, icon, dpi);
         SetForegroundWindow(hwnd);
         let choice = TrackPopupMenuEx(
             menu,
@@ -305,6 +290,86 @@ fn popup(hwnd: HWND) {
         command(hwnd, choice);
     }
 }
+// The overflow flyout can put the icon several rows above the actual taskbar.
+// Look up the shell bar on this monitor, including a revealed auto-hide bar.
+fn taskbar_rect(monitor: HMONITOR) -> Option<RECT> {
+    for class in [
+        windows_sys::w!("Shell_TrayWnd"),
+        windows_sys::w!("Shell_SecondaryTrayWnd"),
+    ] {
+        let mut hwnd = ptr::null_mut();
+        // SAFETY: Windows supplies each HWND. The output rectangle lives through the call.
+        unsafe {
+            loop {
+                hwnd = FindWindowExW(ptr::null_mut(), hwnd, class, ptr::null());
+                if hwnd.is_null() {
+                    break;
+                }
+                let mut rect = RECT::default();
+                if IsWindowVisible(hwnd) != 0
+                    && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == monitor
+                    && GetWindowRect(hwnd, &mut rect) != 0
+                    && rect.right > rect.left
+                    && rect.bottom > rect.top
+                {
+                    return Some(rect);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn tray_position(
+    mut p: POINT,
+    monitor: &MONITORINFO,
+    bar: Option<RECT>,
+    icon: RECT,
+    dpi: u32,
+) -> (POINT, u32) {
+    // Keep this in physical pixels, independent of the scaled text and icons.
+    const GAP: i32 = 8;
+    let mut work = monitor.rcWork;
+    let screen = monitor.rcMonitor;
+    if let Some(bar) = bar {
+        if bar.right - bar.left > bar.bottom - bar.top {
+            if bar.top > (screen.top + screen.bottom) / 2 {
+                work.bottom = work.bottom.min(bar.top);
+                p.y = work.bottom;
+            } else {
+                work.top = work.top.max(bar.bottom);
+                p.y = work.top;
+            }
+        } else if bar.left > (screen.left + screen.right) / 2 {
+            work.right = work.right.min(bar.left);
+            p.x = work.right;
+        } else {
+            work.left = work.left.max(bar.right);
+            p.x = work.left;
+        }
+    } else if work.bottom < screen.bottom {
+        p.y = work.bottom;
+    } else if work.top > screen.top {
+        p.y = work.top;
+    } else if work.right < screen.right {
+        p.x = work.right;
+    } else if work.left > screen.left {
+        p.x = work.left;
+    } else if icon.right > icon.left && icon.bottom > icon.top {
+        let near = 68 * dpi as i32 / 96;
+        if icon.bottom >= screen.bottom - near {
+            work.bottom = icon.top;
+        } else if icon.top <= screen.top + near {
+            work.top = icon.bottom;
+        } else if icon.right >= screen.right - near {
+            work.right = icon.left;
+        } else if icon.left <= screen.left + near {
+            work.left = icon.right;
+        }
+    }
+    position(p, work, GAP)
+}
+
 fn position(mut p: POINT, work: RECT, gap: i32) -> (POINT, u32) {
     let mut flags = 0;
     if work.right > work.left && work.bottom > work.top {
@@ -405,6 +470,50 @@ unsafe fn menu_item(msg: u32, l: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn taskbar_gap_is_eight_physical_pixels_even_from_overflow() {
+        let screen = RECT {
+            left: -2560,
+            top: -240,
+            right: 0,
+            bottom: 1200,
+        };
+        for dpi in [96, 120, 144, 192, 288] {
+            let bar = RECT {
+                top: screen.bottom - 48 * dpi / 96,
+                ..screen
+            };
+            for bottom in [screen.bottom, bar.top] {
+                let monitor = MONITORINFO {
+                    rcMonitor: screen,
+                    rcWork: RECT { bottom, ..screen },
+                    ..Default::default()
+                };
+                for y in [bar.top + 10, bar.top - 340, bar.top - 750] {
+                    let (p, flags) = tray_position(
+                        POINT { x: -200, y },
+                        &monitor,
+                        Some(bar),
+                        RECT::default(),
+                        dpi as u32,
+                    );
+                    assert_eq!(bar.top - p.y, 8);
+                    assert_ne!(flags & TPM_BOTTOMALIGN, 0);
+                }
+                if bottom == bar.top {
+                    let (p, _) = tray_position(
+                        POINT { x: -200, y: 500 },
+                        &monitor,
+                        None,
+                        RECT::default(),
+                        dpi as u32,
+                    );
+                    assert_eq!(bar.top - p.y, 8);
+                }
+            }
+        }
+    }
+
     #[test]
     fn monitor_edges_keep_menu_inside_work_area() {
         let work = RECT {

@@ -27,6 +27,7 @@ mod regression;
 mod still;
 mod tiles;
 mod timeline_editor;
+mod updates;
 
 use crate::fixed::Fixed;
 use crate::formula::{Formula, JULIA, MAX_FORMULA_ZOOM};
@@ -216,6 +217,7 @@ pub struct Studio {
     #[cfg(windows)]
     tray: Option<crate::tray::Icon>,
     about_open: bool,
+    updates: updates::Updates,
     prompt: Option<Prompt>,
     closing: bool,
     formula: FormulaEditor,
@@ -298,11 +300,16 @@ pub struct Studio {
 }
 
 impl Studio {
-    pub fn new(cc: &eframe::CreationContext<'_>, _interactive: bool) -> Self {
-        let app = Self::with_context(&cc.egui_ctx);
+    pub fn new(cc: &eframe::CreationContext<'_>, interactive: bool) -> Self {
+        let mut app = Self::with_context(&cc.egui_ctx);
+        if interactive {
+            app.updates.init();
+        }
+        if interactive && app.appearance.check_updates {
+            app.updates.start(&cc.egui_ctx, false);
+        }
         #[cfg(windows)]
-        if _interactive {
-            let mut app = app;
+        if interactive {
             app.tray = crate::tray::Icon::attach(cc);
             if app.tray.is_none() {
                 app.project_files.status = "Windows notification icon unavailable.".into();
@@ -404,6 +411,7 @@ impl Studio {
             #[cfg(windows)]
             tray: None,
             about_open: false,
+            updates: updates::Updates::default(),
             prompt: None,
             closing: false,
             formula: FormulaEditor::default(),
@@ -1671,8 +1679,14 @@ impl Studio {
             "Project format {} · reads formats 1 and 2",
             crate::project::VERSION
         ));
+        if ui.add(Mark::Update.row("Check for updates…")).clicked() {
+            self.updates.start(ui.ctx(), true);
+            ui.close();
+        }
+        ui.checkbox(&mut self.appearance.check_updates, "Check on startup")
+            .on_hover_text("Ask GitHub for new GenBrot releases when the app starts.");
         if ui
-            .add(Mark::Update.row("View updates on GitHub…"))
+            .add(Mark::Download.row("View updates on GitHub…"))
             .on_hover_text("Open the latest release and downloads in your browser.")
             .clicked()
         {
@@ -3188,10 +3202,12 @@ impl Studio {
         } else {
             self.last_animation = Instant::now();
         }
+        self.updates.poll();
         let prior = self.history_snapshot();
         self.history.skip = false;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.prompt.is_none()
+            && !self.updates.open
             && !ctx.text_edit_focused()
             && let Some(project) = self.history.cancel()
         {
@@ -3202,7 +3218,7 @@ impl Studio {
                 self.project_files.status = e;
             }
         }
-        if self.prompt.is_none() && self.checked.is_none() {
+        if !self.updates.open && self.prompt.is_none() && self.checked.is_none() {
             self.history_shortcuts(&ctx);
             if !ctx.text_edit_focused()
                 && self.mapping.is_none()
@@ -3216,7 +3232,11 @@ impl Studio {
         self.toolbar(ui);
         self.receive_png(&ctx);
         self.messages(ui);
-        if self.prompt.is_none() && self.checked.is_none() && self.mapping.is_none() {
+        if !self.updates.open
+            && self.prompt.is_none()
+            && self.checked.is_none()
+            && self.mapping.is_none()
+        {
             self.key_undo_notice(&ctx);
         }
         let full_timeline = !self.tabbed() || ui.available_width() < 1110.;
@@ -3286,6 +3306,11 @@ impl Studio {
             self.show_inspector(&ctx);
             if self.about_open {
                 self.show_about(&ctx);
+            } else if self.checked.is_none()
+                && self.mapping.is_none()
+                && self.recovery_browser.is_none()
+            {
+                self.show_updates(&ctx);
             }
         }
         let mut project = self.history_snapshot();

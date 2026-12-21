@@ -189,6 +189,11 @@ pub(super) struct Appearance {
     pub wheel_percent: u16,
     #[serde(default = "smoothing_default")]
     pub smoothing_ms: u16,
+    #[serde(default = "updates_enabled")]
+    pub check_updates: bool,
+}
+fn updates_enabled() -> bool {
+    true
 }
 fn default_target() -> u32 {
     30
@@ -228,6 +233,7 @@ impl Default for Appearance {
             tabbed: Some(false),
             wheel_percent: wheel_default(),
             smoothing_ms: smoothing_default(),
+            check_updates: updates_enabled(),
         }
     }
 }
@@ -820,6 +826,7 @@ fn preferences_persist_and_invalid_preferences_preserve_the_last_good_file() {
         tabbed: Some(true),
         wheel_percent: 175,
         smoothing_ms: 18,
+        check_updates: false,
         locks: 0x123456789,
         fast_motion: true,
         adaptive: true,

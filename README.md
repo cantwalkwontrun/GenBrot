@@ -2,13 +2,13 @@
 
 An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](https://github.com/Divetoxx/Mandelbrot/releases/tag/v6.1.0). It calculates the image as you navigate. Dark pixels have reached the iteration limit without escaping. Membership of the set can still be uncertain.
 
-## GenBrot 0.6.0 Preview 9
+## GenBrot 0.6.0 Preview 10
 
-[Download Preview 9 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.9) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest). The in-app update link opens the stable release.
+[Download Preview 10 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.10) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest).
 
 ### Windows notification area
 
-Preview 9 adds a Silk icon beside the clock while GenBrot is running. If you cannot see it, open the hidden icons arrow. You can drag the icon onto the visible part of the taskbar. Windows controls which icons stay visible.
+Preview 10 positions the tray menu 8 physical pixels from the taskbar. Look for the Silk icon beside the clock while GenBrot is running. If you cannot see it, open the hidden icons arrow. You can drag the icon onto the visible part of the taskbar. Windows controls which icons stay visible.
 
 - Click the icon to bring GenBrot forward or restore a minimised window.
 - Right-click for **Show GenBrot**, **Minimise**, **About GenBrot** and **Exit**.
@@ -98,7 +98,11 @@ Open **Twilight.mandelbrot** from the Windows preview folder or [the example pro
 
 ## Run
 
-Open **Project → View updates on GitHub** to see the latest release and downloads in your browser. The menu shows your running version above the link. Updates are installed manually.
+GenBrot checks GitHub for releases once at startup. Turn this off under **Project → Check on startup** or use **Project → Check for updates** at any time. Preview builds include newer previews and stable releases. Stable builds only offer stable releases. The check sends no project data.
+
+**What’s new** shows both versions and the release notes. On Windows x64, choose **Download update** to check the ZIP against GitHub’s SHA-256 digest. GenBrot is unsigned. The checksum verifies the downloaded bytes against the release metadata. Choose **Install and restart** once you have saved changes and finished exports. **Later** keeps a verified download in memory until you quit. Reopen **Project → Check for updates** to finish.
+
+The updater replaces only the running executable at its existing path, preserving shortcuts, projects and preferences. It keeps the previous executable in a neighbouring GenBrot-backup folder and attempts to restore it if the new process cannot start. For read-only folders, missing digests or the full package with updated documentation and examples, use **Save ZIP** or **Release notes**.
 
 On x64 Windows, download the ZIP from the [latest release](https://github.com/cantwalkwontrun/GenBrot/releases/latest), extract it and open `GenBrot.exe`. Video export requires FFmpeg. You can explore fractals and save PNGs without it.
 
