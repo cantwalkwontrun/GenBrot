@@ -26,10 +26,14 @@ pub(super) enum Mark {
 }
 impl Mark {
     pub fn icon(self) -> Atom<'static> {
+        self.icon_with_color(None)
+    }
+
+    pub fn icon_with_color(self, color: Option<egui::Color32>) -> Atom<'static> {
         Atom::paint(Vec2::splat(17.), move |ui, args| {
             let p = ui.painter();
             let at = |x: f32, y: f32| args.rect.center() + vec2(x, y);
-            let ink = Stroke::new(1.45, args.fallback_text_color);
+            let ink = Stroke::new(1.45, color.unwrap_or(args.fallback_text_color));
             let line = |pts: &[(f32, f32)]| {
                 p.add(egui::Shape::line(
                     pts.iter().map(|&(x, y)| at(x, y)).collect(),

@@ -2,9 +2,11 @@
 
 An interactive Rust desktop explorer inspired by [Divetoxx/Mandelbrot v6.1.0](https://github.com/Divetoxx/Mandelbrot/releases/tag/v6.1.0). It calculates the image as you navigate. Dark pixels have reached the iteration limit without escaping. Membership of the set can still be uncertain.
 
-## GenBrot 0.6.0 Preview 10
+## GenBrot 0.6.0 Preview 11
 
-[Download Preview 10 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.10) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest).
+[Download Preview 11 for Windows x64](https://github.com/cantwalkwontrun/GenBrot/releases/tag/v0.6.0-preview.11) or [get the latest stable version](https://github.com/cantwalkwontrun/GenBrot/releases/latest).
+
+Preview 11 restores the camera icon on the Export video button across all 14 themes.
 
 ### Windows notification area
 

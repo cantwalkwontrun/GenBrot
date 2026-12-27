@@ -524,13 +524,12 @@ impl Studio {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ink = Color32::from_rgb(9, 20, 28);
                         if ui
                             .add(
                                 egui::Button::new((
-                                    Mark::Video.icon(),
-                                    RichText::new("Export video")
-                                        .strong()
-                                        .color(Color32::from_rgb(9, 20, 28)),
+                                    Mark::Video.icon_with_color(Some(ink)),
+                                    RichText::new("Export video").strong().color(ink),
                                 ))
                                 .fill(accent)
                                 .min_size(vec2(106., 32.)),
@@ -850,6 +849,58 @@ fn preferences_persist_and_invalid_preferences_preserve_the_last_good_file() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_camera_contrasts_with_every_theme() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_context(&ctx);
+        for &theme in Theme::ALL {
+            studio.appearance.theme = theme;
+            theme.apply(&ctx);
+            let mut draw = || {
+                crate::app::headless(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1440., 900.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| studio.toolbar(ui),
+                )
+            };
+            let _ = draw();
+            let frame = draw();
+            let label = frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Export video" => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let camera = frame.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.size() == vec2(9., 10.)
+                        && (label.left() - r.rect.center().x).abs() < 28.
+                        && (label.center().y - r.rect.center().y).abs() < 4. =>
+                {
+                    Some(r.stroke.color)
+                }
+                _ => None,
+            });
+            assert_eq!(
+                camera,
+                Some(Color32::from_rgb(9, 20, 28)),
+                "{}",
+                theme.name()
+            );
+            assert_ne!(camera, Some(theme.accent()));
+        }
+    }
 
     #[test]
     fn themes_migrate_and_preserve_panels_and_opacity() {
