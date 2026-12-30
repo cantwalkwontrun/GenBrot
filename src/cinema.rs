@@ -344,11 +344,17 @@ impl Effects {
         let seed = (self.frame / self.hold.max(1)).wrapping_mul(0x9e3779b9);
         let trail = offset(32.).max(2);
         let steps = 2.0_f32.powf(7. - poster * 5.4);
+        // Only displaced or neighbouring samples need the unmodified source row.
+        let buffer_row = [split, jitter, echo, blur, halo, streak]
+            .iter()
+            .any(|&level| level != 0.);
         pixels.par_chunks_mut(w * 4).enumerate().for_each_init(
             Vec::<u8>::new,
             |source, (row, dst)| {
-                source.clear();
-                source.extend_from_slice(dst);
+                if buffer_row {
+                    source.clear();
+                    source.extend_from_slice(dst);
+                }
                 let y = top + row;
                 let fy = (y as f32 + 0.5) / h as f32;
                 let shift = offset(
@@ -370,6 +376,10 @@ impl Effects {
                     let speck = grain * 78. * noise((y * w + x) as u32 ^ seed);
                     let mut col = [0.; 3];
                     for (i, value) in col.iter_mut().enumerate() {
+                        if !buffer_row {
+                            *value = pixel[i] as f32;
+                            continue;
+                        }
                         let dir = 1 - i as isize;
                         let ix = u + rgb.floor() as isize * dir;
                         let mut a = read(ix, i);
@@ -503,6 +513,25 @@ mod tests {
             assert!(image(&fx) == clean);
         }
     }
+    #[test]
+    fn local_effects_match_buffered_rows_byte_for_byte() {
+        let mut fx = Effects {
+            enabled: true,
+            mix: 0.73,
+            frame: 17,
+            manual: 32767,
+            ..Default::default()
+        };
+        for channel in [0, 1, 5, 6, 7, 8, 12, 13, 14] {
+            fx.levels[channel] = 0.61;
+            let local = image(&fx);
+            // Nonzero jitter forces buffering but rounds to zero pixel displacement.
+            fx.levels[9] = 0.0001;
+            assert_eq!(local, image(&fx));
+            fx.levels[9] = 0.;
+        }
+    }
+
     #[test]
     fn grain_is_stable_until_the_next_hold_period() {
         let mut fx = Effects {

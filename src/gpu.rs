@@ -172,6 +172,26 @@ pub fn zoom_limit(view: &crate::fractal::View, width: usize, height: usize, samp
     (span.max(0.) / (margin * height.max(1) as f64 * largest)).log10()
 }
 
+fn sample_count(
+    width: usize,
+    height: usize,
+    samples: usize,
+    rows: &std::ops::Range<usize>,
+) -> Result<u32, &'static str> {
+    if rows.is_empty() || rows.end > height {
+        return Err("invalid GPU row range");
+    }
+    if u32::try_from(height).is_err() {
+        return Err("image height exceeds the GPU range");
+    }
+    width
+        .checked_mul(rows.len())
+        .and_then(|n| n.checked_mul(samples))
+        .and_then(|n| n.checked_mul(samples))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or("too many samples for GPU")
+}
+
 fn dispatch(
     request: &RenderRequest,
     current: &AtomicU64,
@@ -189,6 +209,7 @@ fn dispatch(
         request.height.max(1),
         request.samples.max(1),
     );
+    let total = sample_count(width, height, samples, &rows)?;
     let centre = [request.view.re.to_f64(), request.view.im.to_f64()];
     let span = request.view.span();
     if request.view.zoom > zoom_limit(&request.view, width, height, samples) {
@@ -215,12 +236,17 @@ fn dispatch(
         .get_or_init(ComputeDevice::open)
         .as_ref()
         .map_err(Clone::clone)?;
+    if cancelled() {
+        return Ok(None);
+    }
     if gpu.failed.load(Ordering::Relaxed) {
         return Err("compute device is unavailable".into());
     }
     let pipeline = gpu.pipeline(program)?;
-    let total = u32::try_from(width * rows.len() * samples * samples)
-        .map_err(|_| "too many samples for GPU".to_owned())?;
+    // Pipeline compilation or waiting on the shared cache may outlive a preview.
+    if cancelled() {
+        return Ok(None);
+    }
     let total = if probe { total.min(WORKGROUP) } else { total };
     // Bound kernel work so cancellation can be checked between readbacks.
     let weight = 1 + ops as u32 / 6;
@@ -271,6 +297,9 @@ fn dispatch(
         chunk: [0; 4],
         parameters,
     };
+    if cancelled() {
+        return Ok(None);
+    }
     let mut values = Vec::with_capacity(total as usize);
     // Queue ordering guarantees uniform write -> dispatch -> staging copy.
     // Map one staging buffer while the next dispatch is running. Keep at
@@ -359,6 +388,33 @@ fn dispatch(
         elapsed: started.elapsed(),
         renderer: format!("GPU · {} · single precision", gpu.name),
     }))
+}
+
+#[test]
+fn gpu_sample_count_checks_row_bounds_and_overflow() {
+    assert_eq!(sample_count(7680, 4320, 8, &(4318..4320)), Ok(983_040));
+    assert!(sample_count(1, 1, 1, &(0..0)).is_err());
+    assert!(sample_count(1, 1, 1, &(0..2)).is_err());
+    assert!(sample_count(usize::MAX, 2, 1, &(0..2)).is_err());
+    assert!(sample_count(1, 1, usize::MAX, &(0..1)).is_err());
+    assert!(sample_count(65536, 65536, 1, &(0..65536)).is_err());
+}
+
+#[test]
+fn cancelled_gpu_request_skips_validation_and_device_setup() {
+    let request = RenderRequest {
+        generation: 1,
+        width: usize::MAX,
+        height: 2,
+        samples: 2,
+        max_iterations: 20,
+        view: Default::default(),
+        camera_aspect: None,
+        formula: None,
+    };
+    let stale = AtomicU64::new(2);
+    assert!(render(&request, &stale, true).unwrap().is_none());
+    assert_eq!(probe(&request, &stale), "Cancelled");
 }
 
 #[test]

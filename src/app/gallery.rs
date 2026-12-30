@@ -156,14 +156,20 @@ impl Gallery {
         self.generate(ctx, backend);
     }
 
+    fn begin_generation(&mut self) -> u64 {
+        // Discard queued results even if the replacement worker fails to start.
+        self.receiver = None;
+        self.action_status.clear();
+        self.tiles.retain(|tile| tile.pinned);
+        self.first_column = 0;
+        self.current.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn generate(&mut self, ctx: &egui::Context, backend: Backend) {
         let Some(base) = self.base.clone() else {
             return;
         };
-        self.action_status.clear();
-        self.tiles.retain(|tile| tile.pinned);
-        self.first_column = 0;
-        let generation = self.current.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = self.begin_generation();
         let current = Arc::clone(&self.current);
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
@@ -432,6 +438,20 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), press(true), press(false)]
+    }
+
+    #[test]
+    fn restarting_discards_queued_results_before_worker_launch() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(ResultItem::Finished(Ok(()))).unwrap();
+        let mut gallery = Gallery {
+            receiver: Some(rx),
+            ..Default::default()
+        };
+        let previous = gallery.current.load(Ordering::Relaxed);
+        assert_ne!(gallery.begin_generation(), previous);
+        assert!(gallery.receiver.is_none());
+        assert!(tx.send(ResultItem::Finished(Ok(()))).is_err());
     }
 
     #[test]

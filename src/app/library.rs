@@ -139,11 +139,13 @@ impl Browser {
         Ok(())
     }
 
-    fn pin(&mut self, name: &str) {
+    fn set_pinned(&mut self, name: &str, pinned: bool) {
         self.message = self
             .edit(|data| {
-                if !data.pins.remove(name) {
+                if pinned {
                     data.pins.insert(name.into());
+                } else {
+                    data.pins.remove(name);
                 }
                 Ok(())
             })
@@ -204,7 +206,7 @@ impl Browser {
                 })
                 .clicked()
             {
-                self.pin(name);
+                self.set_pinned(name, !pinned);
             }
             let row = ui
                 .add_sized(
@@ -370,8 +372,8 @@ mod tests {
         let stops = [[10, 20, 30], [60, 90, 120]];
         a.name = "Moon Glass".into();
         a.save(&stops);
-        a.pin("Moon Glass");
-        b.pin("Ember");
+        a.set_pinned("Moon Glass", true);
+        b.set_pinned("Ember", true);
         let mut browser = Browser::load(Some(file.clone()));
         browser.pinned_only = true;
         assert!(browser.matches("Ember", "Studio"));
@@ -383,8 +385,22 @@ mod tests {
         browser.save(&[[1, 2, 3], [4, 5, 6]]);
         assert_eq!(Library::read(&file).unwrap().named["Moon Glass"], stops);
         std::fs::write(&file, b"invalid").unwrap();
-        browser.pin("Ocean");
+        browser.set_pinned("Ocean", true);
         assert_eq!(std::fs::read(file).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn stale_windows_agree_on_the_same_favourite_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("palette.json");
+        let mut a = Browser::load(Some(file.clone()));
+        let mut b = Browser::load(Some(file.clone()));
+        for wanted in [true, false] {
+            a.set_pinned("Ember", wanted);
+            b.set_pinned("Ember", wanted);
+            assert!(a.message.is_empty() && b.message.is_empty());
+            assert_eq!(Library::read(&file).unwrap().pins.contains("Ember"), wanted);
+        }
     }
 
     #[test]

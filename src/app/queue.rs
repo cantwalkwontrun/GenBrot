@@ -17,7 +17,7 @@ struct Outcome {
 struct Task {
     handle: std::thread::JoinHandle<String>,
     control: Arc<VideoControl>,
-    copying: bool,
+    copy_destination: Option<PathBuf>,
 }
 #[derive(Default)]
 pub(super) struct Queue {
@@ -88,7 +88,12 @@ impl Queue {
         self.waiting.len()
     }
     pub fn reserved(&self, path: &Path) -> bool {
-        self.waiting.iter().any(|e| same_path(&e.destination, path))
+        self.task
+            .as_ref()
+            .filter(|task| !task.handle.is_finished())
+            .and_then(|task| task.copy_destination.as_deref())
+            .is_some_and(|dest| same_path(dest, path))
+            || self.waiting.iter().any(|e| same_path(&e.destination, path))
     }
     pub fn finish(&mut self, status: &str) {
         if let Some(entry) = self.current.take() {
@@ -132,7 +137,7 @@ impl Queue {
     fn launch(
         &mut self,
         ctx: &egui::Context,
-        copying: bool,
+        copy_destination: Option<PathBuf>,
         run: impl FnOnce(&VideoControl) -> String + Send + 'static,
     ) {
         let control = Arc::new(VideoControl::new());
@@ -148,7 +153,7 @@ impl Queue {
         self.task = Some(Task {
             control,
             handle,
-            copying,
+            copy_destination,
         });
     }
     pub fn tools_busy(&self) -> bool {
@@ -174,7 +179,7 @@ impl Studio {
                 .queue
                 .task
                 .as_ref()
-                .is_some_and(|t| t.copying && !t.handle.is_finished())
+                .is_some_and(|t| t.copy_destination.is_some() && !t.handle.is_finished())
             || self.active_video.is_some()
             || self.queue.pending() > 0
             || self.queue.checked()
@@ -256,7 +261,7 @@ impl Studio {
                 self.queue.report = t.handle.join().unwrap_or_else(|_| "Worker stopped.".into());
             } else {
                 ui.spinner();
-                if t.copying {
+                if t.copy_destination.is_some() {
                     ui.label("Saving recovered video…");
                 } else if ui.button("Cancel checkpoint scan").clicked() {
                     t.control.cancel();
@@ -309,7 +314,7 @@ impl Studio {
             );
         }
         if !jobs.is_empty() {
-            self.queue.launch(&ctx, false, move |control| {
+            self.queue.launch(&ctx, None, move |control| {
                 let mut report = String::new();
                 for job in jobs {
                     let result = video::scan_frames(&job, control).unwrap_or_else(|e| e);
@@ -360,8 +365,15 @@ impl Studio {
                 return;
             }
             let decoder = (!self.queue.skip_decode).then(|| self.video_options.ffmpeg.clone());
-            self.queue.launch(&ctx, true, move |control| {
-                match video::recover_copy(&source, &path, decoder.as_deref(), control) {
+            self.queue.launch(
+                &ctx,
+                Some(path.clone()),
+                move |control| match video::recover_copy(
+                    &source,
+                    &path,
+                    decoder.as_deref(),
+                    control,
+                ) {
                     Ok(()) => format!(
                         "Copied {}. {} Original retained.",
                         path.display(),
@@ -372,8 +384,8 @@ impl Studio {
                         }
                     ),
                     Err(e) => format!("Could not save copy. {e}"),
-                }
-            });
+                },
+            );
         }
     }
 
@@ -520,6 +532,30 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_copy_reserves_destination_until_finished() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("clip.mp4");
+        let mut studio = Studio::with_context(&ctx);
+        let (release, wait) = mpsc::channel();
+        studio.queue.launch(&ctx, Some(dest.clone()), move |_| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            String::new()
+        });
+        studio.video_options.output = dest.to_string_lossy().into_owned();
+        assert!(studio.enqueue().unwrap_err().contains("already in use"));
+        assert!(
+            studio
+                .queue
+                .reserved(&dir.path().join("clip.mp4.frames/job.mp4"))
+        );
+        assert!(!studio.queue.reserved(&dir.path().join("other.mp4")));
+        release.send(()).unwrap();
+        studio.queue.shutdown();
+        studio.enqueue().unwrap();
+    }
 
     #[test]
     fn fallback_approval_survives_queue_rechecks_until_explicit_start() {

@@ -11,7 +11,7 @@ pub(super) struct ProjectFiles {
     pub autosave_error: Option<String>,
     disk_version: Option<Vec<u8>>,
     saved: Option<Project>,
-    observed: Option<Vec<u8>>,
+    observed: Option<Project>,
     due: Option<Instant>,
     playhead: Position,
     repeat_frame: Option<u32>,
@@ -34,6 +34,20 @@ impl Default for ProjectFiles {
     }
 }
 
+// Compare the owned frame snapshot without serialising on every repaint.
+// These session-only fields are skipped by the project serialiser.
+fn recovery_snapshot(mut snapshot: Project) -> Project {
+    snapshot.draft_conflict = None;
+    snapshot.pan_links = None;
+    snapshot.pan_centre = None;
+    snapshot.inactive.clear();
+    snapshot.video.ffmpeg.clear();
+    snapshot.video.draft_content = None;
+    snapshot.video.source_timing = None;
+    snapshot.scene.colours.effects.frame = 0;
+    snapshot
+}
+
 impl ProjectFiles {
     pub fn begin(&mut self, file: Option<(PathBuf, Vec<u8>)>, snapshot: &Project, recovered: bool) {
         let (path, version) = file.unzip();
@@ -42,7 +56,7 @@ impl ProjectFiles {
         self.repeat_frame = snapshot.repeat_frame;
         self.due = None;
         self.autosave_error = None;
-        self.observed = serde_json::to_vec(snapshot).ok();
+        self.observed = Some(recovery_snapshot(snapshot.clone()));
         self.saved = (!recovered).then(|| snapshot.clone());
         if self.recovery.is_some() {
             self.recovery = new_recovery(path.as_deref());
@@ -92,15 +106,13 @@ impl ProjectFiles {
             self.playhead = snapshot.playhead;
             self.repeat_frame = snapshot.repeat_frame;
         }
-        let Ok(data) = serde_json::to_vec(&snapshot) else {
-            return;
-        };
-        if self.observed.as_ref() != Some(&data) {
+        let snapshot = recovery_snapshot(snapshot);
+        if self.observed.as_ref() != Some(&snapshot) {
             if self.observed.is_some() {
                 self.due
                     .get_or_insert(Instant::now() + Duration::from_millis(850));
             }
-            self.observed = Some(data);
+            self.observed = Some(snapshot);
         }
         if let Some(due) = self.due {
             let remaining = due.saturating_duration_since(Instant::now());
@@ -119,8 +131,11 @@ impl ProjectFiles {
         if self.due.is_none() {
             return;
         }
-        if let (Some(path), Some(data)) = (&self.recovery, &self.observed) {
-            match project::write_recovery(path, data) {
+        if let (Some(path), Some(snapshot)) = (&self.recovery, &self.observed) {
+            let result = serde_json::to_vec(snapshot)
+                .map_err(|error| error.to_string())
+                .and_then(|data| project::write_recovery(path, &data));
+            match result {
                 Ok(()) => {
                     self.due = None;
                     self.autosave_error = None;
@@ -150,4 +165,37 @@ fn new_recovery(path: Option<&std::path::Path>) -> Option<PathBuf> {
         root.with_file_name("Recovery")
             .join(format!("{name}-{stamp}-{}.mandelbrot", std::process::id())),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_frames_still_flush_the_latest_edit_at_the_original_deadline() {
+        let mut project: Project =
+            serde_json::from_str(include_str!("../../examples/Twilight.mandelbrot")).unwrap();
+        let mut files = ProjectFiles::default();
+        files.begin(None, &project, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autosave.mandelbrot");
+        files.recovery = Some(path.clone());
+        let ctx = egui::Context::default();
+        project.video.ffmpeg = "local.exe".into();
+        project.scene.colours.effects.frame += 1;
+        project.pan_links = Some([true, false]);
+        files.observe(project.clone(), false, &ctx);
+        assert!(files.due.is_none());
+        project.scene.name = "First".into();
+        files.observe(project.clone(), false, &ctx);
+        let deadline = files.due.unwrap();
+        project.scene.name = "Latest".into();
+        files.observe(project.clone(), false, &ctx);
+        assert_eq!(files.due, Some(deadline));
+        assert!(!path.exists());
+        files.due = Some(Instant::now());
+        files.observe(project, false, &ctx);
+        assert_eq!(Project::read(&path).unwrap().scene.name, "Latest");
+        assert!(files.due.is_none());
+    }
 }

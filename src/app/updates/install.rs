@@ -113,18 +113,24 @@ fn extract(bytes: &[u8], version: &Version) -> Result<Vec<u8>, Box<dyn std::erro
 pub(super) struct Installer {
     pub(super) original: Option<same_file::Handle>,
     pending: Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
+    discard_pending: bool,
     ready: Option<Vec<u8>>,
     pub(super) error: Option<String>,
 }
 
 impl Installer {
     pub(super) fn reset(&mut self) {
-        self.pending = None;
+        // The blocking HTTP call can outlive the dialogue. Keep its slot until
+        // completion so reopening cannot stack concurrent package downloads.
+        self.discard_pending = self.pending.is_some();
         self.ready = None;
         self.error = None;
     }
 
     pub(super) fn start(&mut self, package: Package, ctx: egui::Context) {
+        if self.pending.is_some() {
+            return;
+        }
         self.reset();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -149,10 +155,17 @@ impl Installer {
             Err(_) => Err("The download was interrupted.".into()),
         };
         self.pending = None;
+        if std::mem::take(&mut self.discard_pending) {
+            return;
+        }
         match result {
             Ok(bytes) => self.ready = Some(bytes),
             Err(message) => self.error = Some(message),
         }
+    }
+
+    pub(super) fn discarding(&self) -> bool {
+        self.discard_pending
     }
 
     pub(super) fn action(&self) -> Action {
@@ -231,6 +244,27 @@ fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismissed_download_holds_its_slot_and_discards_late_results() {
+        for result in [Ok(vec![1]), Err(String::from("late failure"))] {
+            let (tx, rx) = mpsc::channel();
+            let mut updates = Updates::default();
+            updates.installer.pending = Some(rx);
+            for _ in 0..3 {
+                updates.installer.reset();
+                assert!(updates.installer.discarding());
+                updates.poll();
+                assert!(updates.pending.is_none());
+                assert!(updates.installer.action() == Action::Waiting);
+            }
+            tx.send(result).unwrap();
+            updates.poll();
+            assert!(!updates.installer.discarding());
+            assert!(updates.installer.action() == Action::Download);
+            assert!(updates.installer.error.is_none());
+        }
+    }
 
     #[test]
     fn changed_or_unverified_packages_are_refused() {

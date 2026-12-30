@@ -34,17 +34,24 @@ impl Frame {
     }
 }
 
+type Output = (Frame, egui::ColorImage, Duration, super::library::Vision);
+
 pub(super) struct ColourWorker {
+    context: egui::Context,
     send: mpsc::Sender<Job>,
-    receive: mpsc::Receiver<(Frame, egui::ColorImage, Duration, super::library::Vision)>,
+    receive: mpsc::Receiver<Output>,
     pub busy: bool,
 }
 
 impl ColourWorker {
     pub fn new(context: &egui::Context) -> Self {
+        Self::start(context).expect("could not start the colour worker")
+    }
+
+    fn start(context: &egui::Context) -> std::io::Result<Self> {
         let (send, jobs) = mpsc::channel::<Job>();
         let (results, receive) = mpsc::channel();
-        let context = context.clone();
+        let repaint = context.clone();
         std::thread::Builder::new()
             .name("fractal-colour".into())
             .spawn(move || {
@@ -75,15 +82,15 @@ impl ColourWorker {
                     {
                         break;
                     }
-                    context.request_repaint();
+                    repaint.request_repaint();
                 }
-            })
-            .expect("could not start the colour worker");
-        Self {
+            })?;
+        Ok(Self {
+            context: context.clone(),
             send,
             receive,
             busy: false,
-        }
+        })
     }
 
     // One in-flight job. Studio keeps only the latest pending palette and geometry.
@@ -95,23 +102,81 @@ impl ColourWorker {
         time: Option<f64>,
         fade: BlendSource,
         cached: Option<Vec<u8>>,
-    ) {
-        self.busy = self
-            .send
-            .send(Job {
-                cached,
-                vision,
-                fade,
-                image,
-                colours,
-                time,
-            })
-            .is_ok();
+    ) -> std::io::Result<()> {
+        let job = Job {
+            cached,
+            vision,
+            fade,
+            image,
+            colours,
+            time,
+        };
+        if let Err(mpsc::SendError(job)) = self.send.send(job) {
+            // A failed send returns the unconsumed job. Retry it exactly once.
+            *self = Self::start(&self.context)?;
+            self.send
+                .send(job)
+                .map_err(|_| std::io::Error::other("colour worker stopped"))?;
+        }
+        self.busy = true;
+        Ok(())
     }
 
-    pub fn poll(&mut self) -> Option<(Frame, egui::ColorImage, Duration, super::library::Vision)> {
-        let result = self.receive.try_recv().ok()?;
-        self.busy = false;
-        Some(result)
+    pub fn poll(&mut self) -> Result<Option<Output>, mpsc::TryRecvError> {
+        if !self.busy {
+            return Ok(None);
+        }
+        match self.receive.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            result => {
+                self.busy = false;
+                result.map(Some)
+            }
+        }
     }
+}
+
+#[test]
+fn disconnected_worker_releases_busy_and_accepts_next_frame() {
+    let (send, jobs) = mpsc::channel();
+    let (results, receive) = mpsc::channel();
+    let mut worker = ColourWorker {
+        context: egui::Context::default(),
+        send,
+        receive,
+        busy: true,
+    };
+    assert!(matches!(worker.poll(), Ok(None)));
+    assert!(worker.busy);
+    drop(jobs);
+    drop(results);
+    assert!(matches!(
+        worker.poll(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(!worker.busy);
+
+    let image = Arc::new(Rendered {
+        generation: 42,
+        width: 1,
+        height: 1,
+        samples: 1,
+        values: vec![0.],
+        allocation: None,
+        preview: false,
+        elapsed: Duration::ZERO,
+        renderer: String::new(),
+    });
+    worker
+        .submit(
+            image,
+            ColourSettings::default(),
+            Default::default(),
+            None,
+            None,
+            Some(vec![0, 0, 0, 255]),
+        )
+        .unwrap();
+    let (frame, ..) = worker.receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(frame.generation, 42);
 }

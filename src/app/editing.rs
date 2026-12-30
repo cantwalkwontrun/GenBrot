@@ -35,6 +35,9 @@ impl History {
             return;
         }
         let previous = self.gesture.take().unwrap_or(previous);
+        if previous == *current {
+            return;
+        }
         // Navigation through an animation is not a project edit.
         let mut comparable = previous.clone();
         comparable.pan_centre = current.pan_centre.clone();

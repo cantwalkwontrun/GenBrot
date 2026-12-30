@@ -165,7 +165,10 @@ impl Studio {
     }
 
     pub(super) fn paint_path(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        if navigation::cancelled(ui.ctx()) || rect.width().min(rect.height()) < 80. {
+        if self.project_modal_open() {
+            // Finish the gesture at the last visible position. Escape belongs to the modal.
+            self.path_overlay.cancel();
+        } else if navigation::cancelled(ui.ctx()) || rect.width().min(rect.height()) < 80. {
             if ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && let Some(drag) = self.path_overlay.drag.take()
             {
@@ -265,8 +268,11 @@ impl Studio {
                 egui::FontId::proportional(15.),
                 Color32::BLACK,
             );
-            if let Some(delta) =
-                navigation::drag_step(&response, &mut self.path_overlay.pointer[usize::from(end)])
+            if !self.project_modal_open()
+                && let Some(delta) = navigation::drag_step(
+                    &response,
+                    &mut self.path_overlay.pointer[usize::from(end)],
+                )
             {
                 if delta == Vec2::ZERO {
                     continue;

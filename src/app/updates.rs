@@ -329,6 +329,10 @@ impl Studio {
                 let installer = &self.updates.installer;
                 let state = installer.action();
                 let (label, message) = match state {
+                    Action::Waiting if installer.discarding() => (
+                        "Please wait…",
+                        "Finishing the previous download. Its contents will be discarded.",
+                    ),
                     Action::Waiting => (
                         "Downloading…",
                         "Downloading and verifying the Windows package. Choose Later to discard this download.",

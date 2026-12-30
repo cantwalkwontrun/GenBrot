@@ -136,6 +136,39 @@ fn line_tracks_midpoint_of_partially_clipped_path() {
 }
 
 #[test]
+fn escape_in_modal_preserves_current_captures() {
+    let ctx = egui::Context::default();
+    let mut s = Studio::with_context(&ctx);
+    s.path_overlay.open = true;
+    let at = handle(&draw(&ctx, &mut s, vec![]), "B");
+    draw(
+        &ctx,
+        &mut s,
+        vec![egui::Event::PointerMoved(at), button(at, true)],
+    );
+    draw(
+        &ctx,
+        &mut s,
+        vec![egui::Event::PointerMoved(at + vec2(70., 30.))],
+    );
+    assert!(s.video_end.is_some());
+    s.updates.open = true;
+    draw(
+        &ctx,
+        &mut s,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    assert!(s.video_end.is_some());
+    assert!(s.path_overlay.drag.is_none());
+}
+
+#[test]
 fn escape_restores_implicit_captures_and_ends_the_drag() {
     let ctx = egui::Context::default();
     let mut s = Studio::with_context(&ctx);

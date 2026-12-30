@@ -1044,6 +1044,14 @@ fn monitor_cancellation(
     })
 }
 
+fn ffmpeg_diagnostic(log: impl Read) -> String {
+    // The byte cap can split a UTF-8 character. Preserve the readable prefix
+    // even if the encoder used another encoding or a partial read failed.
+    let mut bytes = Vec::new();
+    let _ = log.take(16_384).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
 /// Reports completed frames. Caller should invoke this on a background thread.
 pub fn export<F>(
     request: &VideoRequest,
@@ -1197,9 +1205,7 @@ where
     if !status.success() || rendering_result.is_err() {
         use std::io::{Seek, SeekFrom};
         let _ = error_log.seek(SeekFrom::Start(0));
-        let mut message = String::new();
-        let _ = error_log.take(16_384).read_to_string(&mut message);
-        let explanation = message.trim();
+        let explanation = ffmpeg_diagnostic(error_log);
         return Err(if explanation.is_empty() {
             rendering_result
                 .err()
@@ -1216,6 +1222,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_diagnostic_preserves_invalid_and_truncated_text() {
+        let log = b"Cannot open caf\xe9.mp4\r\n";
+        assert_eq!(ffmpeg_diagnostic(&log[..]), "Cannot open caf\u{fffd}.mp4");
+        let prefix = "a".repeat(16_383);
+        let log = format!("{prefix}é hidden");
+        assert_eq!(
+            ffmpeg_diagnostic(log.as_bytes()),
+            format!("{prefix}\u{fffd}")
+        );
+    }
 
     #[test]
     fn old_projects_play_once_and_repeat_settings_round_trip() {

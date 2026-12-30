@@ -83,7 +83,6 @@ impl TimelineEditor {
 
     pub fn close(&mut self) {
         self.clear_selection();
-        self.key_drag = None;
         self.open = false;
         self.preview = false;
         self.pause();

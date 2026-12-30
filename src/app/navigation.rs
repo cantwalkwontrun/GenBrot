@@ -22,6 +22,36 @@ pub(super) struct Navigation {
     pub displayed: Option<View>,
 }
 
+// Layer ownership requires a separate context lock. Copy just the gesture
+// points, keeping press/move/release order even for a one-frame gesture.
+enum Gesture {
+    Press(egui::Pos2),
+    Move(egui::Pos2),
+    Release(egui::Pos2),
+}
+
+fn gestures(ctx: &egui::Context, motion: bool) -> Vec<Gesture> {
+    ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match *event {
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => Some(if pressed {
+                    Gesture::Press(pos)
+                } else {
+                    Gesture::Release(pos)
+                }),
+                Event::PointerMoved(pos) if motion => Some(Gesture::Move(pos)),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
 // egui reports zero drag_delta on release. Consume each position once,
 // including motion before crossing the drag threshold and the final event.
 pub(super) fn drag_step(response: &egui::Response, last: &mut Option<egui::Pos2>) -> Option<Vec2> {
@@ -31,27 +61,17 @@ pub(super) fn drag_step(response: &egui::Response, last: &mut Option<egui::Pos2>
         return None;
     }
     let mut total = None;
-    for event in ctx.input(|i| i.events.clone()) {
+    for event in gestures(ctx, true) {
         match event {
-            Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                ..
-            } => {
+            Gesture::Press(pos) => {
                 *last = owns(response, pos).then_some(pos);
             }
-            Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                ..
-            } => {
+            Gesture::Release(pos) => {
                 if let Some(from) = last.take() {
                     *total.get_or_insert(Vec2::ZERO) += pos - from;
                 }
             }
-            Event::PointerMoved(pos) if last.is_some() => {
+            Gesture::Move(pos) if last.is_some() => {
                 if let Some(from) = last.replace(pos) {
                     *total.get_or_insert(Vec2::ZERO) += pos - from;
                 }
@@ -170,21 +190,17 @@ pub(super) fn rail(
     );
     let mut captured = active;
     let mut release = None;
-    for event in ui.input(|i| i.events.clone()) {
-        if let Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            ..
-        } = event
-        {
-            if pressed {
+    for event in gestures(ui.ctx(), false) {
+        match event {
+            Gesture::Press(pos) => {
                 captured = owns(&r, pos);
                 release = None;
-            } else if captured {
+            }
+            Gesture::Release(pos) if captured => {
                 release = Some(pos);
                 captured = false;
             }
+            _ => {}
         }
     }
     if !r.enabled()
@@ -257,40 +273,42 @@ fn scroll_events(
     let ctx = &response.ctx;
     let line = ctx.options(|o| o.input_options.line_scroll_speed);
     let mut out = Vec::new();
-    for event in &ctx.input(|i| i.events.clone()) {
-        let delta = match event {
-            Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => {
-                *hover = Some(*pos);
-                continue;
+    ctx.input(|i| {
+        for event in &i.events {
+            let delta = match event {
+                Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => {
+                    *hover = Some(*pos);
+                    continue;
+                }
+                Event::PointerGone => {
+                    *hover = None;
+                    continue;
+                }
+                Event::MouseWheel {
+                    unit,
+                    delta,
+                    phase: TouchPhase::Move,
+                    modifiers,
+                    ..
+                } if !modifiers.shift => {
+                    let points = match unit {
+                        MouseWheelUnit::Point => 1.,
+                        MouseWheelUnit::Line => line,
+                        MouseWheelUnit::Page => i.viewport_rect().height(),
+                    };
+                    f64::from(points * delta.y) * 0.0025
+                }
+                Event::Zoom(factor) if *factor > 0. => f64::from(*factor).log10(),
+                _ => 0.,
+            };
+            if delta != 0.
+                && let Some(pos) = *hover
+            {
+                out.push((pos, delta));
             }
-            Event::PointerGone => {
-                *hover = None;
-                continue;
-            }
-            Event::MouseWheel {
-                unit,
-                delta,
-                phase: TouchPhase::Move,
-                modifiers,
-                ..
-            } if !modifiers.shift => {
-                let points = match unit {
-                    MouseWheelUnit::Point => 1.,
-                    MouseWheelUnit::Line => line,
-                    MouseWheelUnit::Page => ctx.input(|i| i.viewport_rect().height()),
-                };
-                f64::from(points * delta.y) * 0.0025
-            }
-            Event::Zoom(factor) if *factor > 0. => f64::from(*factor).log10(),
-            _ => 0.,
-        };
-        if delta != 0.
-            && let Some(pos) = *hover
-            && owns(response, pos)
-        {
-            out.push((pos, delta));
         }
-    }
+    });
+    out.retain(|(pos, _)| owns(response, *pos));
     out
 }
 
@@ -346,7 +364,7 @@ impl Studio {
             || !ctx.input(|i| i.focused)
             || !rect.is_positive()
             || self.was_minimized
-            || self.prompt.is_some()
+            || self.project_modal_open()
             || self.checked.is_some()
             || self.mapping.is_some()
         {

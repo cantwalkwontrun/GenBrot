@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "genbrot"
-version = "0.6.0-preview.11"
+version = "0.6.0-preview.12"
 dependencies = [
  "bytemuck",
  "crc32fast",

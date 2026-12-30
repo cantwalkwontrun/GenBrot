@@ -85,6 +85,33 @@ pub(super) fn publish(
 pub fn save_recovered(source: &Path, path: &Path) -> Result<(), String> {
     recover_copy(source, path, Some("ffmpeg"), &VideoControl::new())
 }
+fn check_copy(control: &VideoControl) -> Result<(), String> {
+    if control.is_cancelled() {
+        return Err("Copy cancelled.".into());
+    }
+    Ok(())
+}
+
+fn copy_movie(
+    mut source: impl std::io::Read,
+    mut target: impl std::io::Write,
+    control: &VideoControl,
+) -> Result<(), String> {
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        check_copy(control)?;
+        let n = match source.read(&mut buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|e| e.to_string())?,
+        };
+        check_copy(control)?;
+        if n == 0 {
+            return Ok(());
+        }
+        target.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+    }
+}
+
 pub fn recover_copy(
     source: &Path,
     path: &Path,
@@ -95,14 +122,16 @@ pub fn recover_copy(
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err("Choose an unused filename.".into());
     }
+    check_copy(control)?;
     check_mp4_header(source)?;
     let path = publication_path(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing folder")?)
         .map_err(|e| e.to_string())?;
-    let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-    std::io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    copy_movie(file, &mut tmp, control)?;
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     check_mp4_header(tmp.path())?;
+    check_copy(control)?;
     if let Some(ffmpeg) = decoder {
         let mut cmd = Command::new(ffmpeg.trim());
         #[cfg(windows)]
@@ -131,7 +160,11 @@ pub fn recover_copy(
                 let _ = child.wait();
                 return Err("Verification cancelled.".into());
             }
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if let Some(status) = child.try_wait().map_err(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                error.to_string()
+            })? {
                 if !status.success() {
                     return Err(
                         "FFmpeg could not decode the complete video track. Original retained."
@@ -143,9 +176,7 @@ pub fn recover_copy(
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
     }
-    if control.is_cancelled() {
-        return Err("Copy cancelled.".into());
-    }
+    check_copy(control)?;
     tmp.persist_noclobber(path).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -153,6 +184,37 @@ pub fn recover_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_recovery_never_opens_source_or_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("movie.mp4");
+        let control = VideoControl::new();
+        control.cancel();
+        let result = recover_copy(&dir.path().join("missing.mp4"), &target, None, &control);
+        assert_eq!(result.unwrap_err(), "Copy cancelled.");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancellation_during_read_discards_the_pending_chunk() {
+        struct Reader<'a>(&'a VideoControl, u8);
+        impl std::io::Read for Reader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if self.1 == 2 {
+                    self.0.cancel();
+                }
+                buf[0] = self.1;
+                Ok(1)
+            }
+        }
+        let control = VideoControl::new();
+        let mut output = Vec::new();
+        let result = copy_movie(Reader(&control, 0), &mut output, &control);
+        assert_eq!(result.unwrap_err(), "Copy cancelled.");
+        assert_eq!(output, [1]);
+    }
+
     #[test]
     #[cfg(windows)]
     fn invalid_windows_names_are_refused() {

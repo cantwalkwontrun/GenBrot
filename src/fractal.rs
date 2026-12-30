@@ -432,10 +432,7 @@ fn cpu_rows(
     let height = request.height.max(1);
     let samples = request.samples.max(1);
     let per_pixel = samples * samples;
-    let x_scale = request.x_scale();
-    let mut values = vec![-1.0_f32; width * rows.len() * per_pixel];
-    let span = request.view.span();
-    let deep = request.formula.is_none() && request.view.zoom >= 9.0;
+    let sample_count = width * rows.len() * per_pixel;
     if let Some(f) = request.formula.as_ref().filter(|f| f.spatially_constant()) {
         let value = f.escape(
             Complex::ZERO,
@@ -444,7 +441,10 @@ fn cpu_rows(
             current,
             &mut Scratch::default(),
         );
-        values.fill(value);
+        if current.load(Ordering::Relaxed) != request.generation {
+            return None;
+        }
+        let values = vec![value; sample_count];
         return (current.load(Ordering::Relaxed) == request.generation).then(|| Rendered {
             allocation: None,
             generation: request.generation,
@@ -457,6 +457,10 @@ fn cpu_rows(
             renderer: "CPU · uniform formula · double precision".into(),
         });
     }
+    let x_scale = request.x_scale();
+    let span = request.view.span();
+    let deep = request.formula.is_none() && request.view.zoom >= 9.0;
+    let mut values = vec![-1.0_f32; sample_count];
     if deep && interior_view(request) {
         return (current.load(Ordering::Relaxed) == request.generation).then(|| Rendered {
             allocation: None,

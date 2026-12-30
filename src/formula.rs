@@ -981,11 +981,11 @@ struct Parser<'a, 'b> {
 
 impl<'a, 'b> Parser<'a, 'b> {
     fn compile(source: &'a str, names: &'b mut Vec<String>) -> Result<Expression, String> {
-        if source.len() > MAX_EXPRESSION_BYTES {
-            return Err(format!("Use at most {MAX_EXPRESSION_BYTES} characters."));
-        }
         if !source.is_ascii() {
             return Err("Use ASCII in the expression, for example * for multiplication.".into());
+        }
+        if source.len() > MAX_EXPRESSION_BYTES {
+            return Err(format!("Use at most {MAX_EXPRESSION_BYTES} characters."));
         }
         let mut parser = Self {
             source,
@@ -1486,6 +1486,15 @@ mod tests {
         let formula = settings.snapshot(&program);
         assert_eq!(formula.parameter(2), Some(-0.74));
         assert_eq!(formula.parameter(3), None);
+    }
+
+    #[test]
+    fn expression_limits_distinguish_unicode_from_excess_ascii() {
+        let mut settings = JULIA.settings();
+        settings.recurrence = "×".repeat(MAX_EXPRESSION_BYTES / 2 + 1);
+        assert!(settings.compile().err().unwrap().contains("Use ASCII"));
+        settings.recurrence = "z".repeat(MAX_EXPRESSION_BYTES + 1);
+        assert!(settings.compile().err().unwrap().contains("Use at most"));
     }
 
     #[test]
